@@ -1,7 +1,7 @@
 # Release notes
 
 The protected Release workflow creates generated GitHub release notes after the
-verified signed tags and prepared commits have been pushed atomically. Notes
+verified signed tags have been pushed atomically. Notes
 exclude only PRs carrying `omit-from-release-notes`. Generic category labels and
 author identity never exclude PRs. Existing published releases are preserved on
 recovery reruns after the same signed history and remote tag objects are verified;
@@ -61,7 +61,7 @@ Before generating new release notes:
    classified. Resolve pending, failed, skipped or uncertain classification and
    correct unverified omission labels before generating notes.
 4. Recheck if the selected main commit, PR contents or classification rules change,
-   then use the protected Release workflow, starting with a dry run.
+   then merge the release PR.
 
 Publication remains asynchronous; the release workflow does not wait for these
 checks. Missing manual verification can leave omissions or unwanted support PRs

@@ -454,18 +454,19 @@ Use [sdkv2/helper_test.go](sdkv2/helper_test.go) for current examples. [sdkv1/he
 
 ## Releases
 
-Start with the [Release dry run workflow](.github/workflows/release-dry-run.yml), then
-publish through the [Release workflow](.github/workflows/release.yml) on `main`.
-Both accept an optional `release-version` input. Leave it empty to calculate the
+Releases are published by merging a version-only pull request from a `release/VERSION`
+branch, generated with `scripts/release/release_pr.py`. The [Release PR
+workflow](.github/workflows/release-pr.yml) validates it without release credentials.
+Merging it starts the [Release workflow](.github/workflows/release.yml), which waits
+for approval, signs, and pushes only the release tags. See
+[release signing](scripts/release/SIGNING.md) for the steps.
+
+The [Release dry run workflow](.github/workflows/release-dry-run.yml) accepts an
+optional `release-version` input. Leave it empty to calculate the
 next patch from the highest stable root version tag (for example, `v1.0.6` becomes
-`v1.0.7`), or enter an exact version such as `v1.1.0`. The independent dry run uses
+`v1.0.7`), or enter an exact version such as `v1.1.0`. It uses
 read-only access, runs the tests, and prepares unsigned manifests without release
 secrets or deployment approval. It creates no commits, tags, or release.
-
-The release workflow validates on a separate runner before requesting approval
-from a member of `scylladb/drivers` other than the triggering operator. Its
-protected job signs and publishes from a fresh runner without validation artifacts
-or caches. See [release signing](scripts/release/SIGNING.md) for dispatch instructions.
 
 Generated notes filter support-only PRs through `omit-from-release-notes`. See
 [release notes](.github/RELEASE_NOTES.md) for classification and merged-PR backfill.

@@ -14,11 +14,14 @@ import unittest
 import time
 from unittest.mock import patch
 
+import release_pr
 import signing
 
 ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY_PRIMARY = signing.PRIMARY
 REPOSITORY_SIGNING = signing.SIGNING
+SHARED = "github.com/scylladb/alternator-client-golang/shared"
+MANIFEST = f"module fixture\n\nrequire {SHARED} v0.9.0\n\nreplace {SHARED} => ../shared\n"
 
 
 @unittest.skipUnless(shutil.which("gpg") and shutil.which("git"), "GnuPG and Git required")
@@ -488,7 +491,8 @@ class SigningTests(unittest.TestCase):
     @contextmanager
     def make_repository(self):
         with self.repository() as directory:
-            for name in ["Makefile", "scripts/release/signing.py", "scripts/release/capture.py", "scripts/release/pipeline.py"]:
+            for name in ["Makefile", "scripts/release/signing.py", "scripts/release/capture.py", "scripts/release/pipeline.py",
+                         "scripts/release/release_pr.py", "scripts/release/release_project.py"]:
                 target = Path(name)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text((ROOT / name).read_text())
@@ -506,8 +510,9 @@ class SigningTests(unittest.TestCase):
             shutil.copyfile(self.public, "scripts/release/publisher.asc")
             for module in ["shared", "sdkv1", "sdkv2"]:
                 Path(module).mkdir()
-                Path(module, "go.mod").write_text("development\n")
+                Path(module, "go.mod").write_text("module fixture\n" if module == "shared" else MANIFEST)
                 Path(module, "Makefile").write_text("update-go-mod:\n\tgo mod tidy\n")
+            Path("scripts/release/version").write_text("0.9.0\n")
             # Stub Go dependency editing; exercise real Make, Git, GPG, and pushes.
             tools = directory / "bin"
             tools.mkdir()
@@ -540,9 +545,9 @@ class SigningTests(unittest.TestCase):
                 "    private = pathlib.Path(" + repr(str(self.private)) + ").read_text()",
                 "    fragment = next(line[:32] for line in private.splitlines() if line and not line.startswith('-') and ':' not in line)",
                 "    assert not any(fragment in value or 'subkey.asc' in value for value in os.environ.values())",
-                "    if args[2].startswith('-require='): pathlib.Path('go.mod').write_text('release\\n')",
-                "    elif args[2].startswith('-replace='): pathlib.Path('go.mod').write_text('development\\n')",
-                "    elif not args[2].startswith('-dropreplace'): sys.exit(24)",
+                "    if len(args) != 3 or not args[2].startswith('-require=' + " + repr(SHARED) + " + '@'): sys.exit(24)",
+                "    manifest = pathlib.Path('go.mod')",
+                "    manifest.write_text(manifest.read_text().replace(' v0.9.0', ' ' + args[2].split('@')[1]))",
                 "else: sys.exit(25)",
             ]) + "\n")
             go.chmod(0o700)
@@ -574,8 +579,9 @@ class SigningTests(unittest.TestCase):
             self.assertFalse(Path(os.environ["GITHUB_ENV"]).exists())
             self.assertEqual(signing.run(["git", "status", "--porcelain"]).strip(), "")
             signing.verify_commit("HEAD")
-            signing.verify_commit("HEAD~1")
-            commit = signing.run(["git", "rev-parse", "HEAD~1"]).strip()
+            commit = signing.run(["git", "rev-parse", "HEAD"]).strip()
+            self.assertEqual(signing.run(["git", "rev-parse", "HEAD~1"]).strip(), os.environ["RELEASE_BASE_COMMIT"])
+            self.assertEqual(Path("scripts/release/version").read_text(), "9.9.9\n")
             tags = ["v9.9.9", "shared/v9.9.9", "sdkv1/v9.9.9", "sdkv2/v9.9.9"]
             for tag in tags:
                 signing.verify_tag(tag, commit)
@@ -583,82 +589,51 @@ class SigningTests(unittest.TestCase):
             signing.run(["git", "init", "--bare", "--quiet", str(remote)])
             signing.run(["git", "remote", "add", "origin", str(remote)])
             def rejected_push():
-                result = subprocess.run(["make", "push-release-commits"],
+                result = subprocess.run(["make", "push-release-tags"],
                                         capture_output=True, text=True, timeout=60)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertEqual(signing.run(["git", "ls-remote", "origin"]).strip(), "")
                 return result
             with self.session():
-                development = signing.run(["git", "rev-parse", "HEAD"]).strip()
-                development_tree = signing.run(["git", "rev-parse", "HEAD^{tree}"]).strip()
                 tag_objects = {tag: signing.run(["git", "rev-parse", "refs/tags/" + tag]).strip()
                                for tag in tags}
                 release_tree = signing.run(["git", "rev-parse", commit + "^{tree}"]).strip()
                 parent = signing.run(["git", "rev-parse", commit + "^"]).strip()
-                for wrong_subject in ("release", "development"):
-                    with self.subTest(wrong_subject=wrong_subject):
+
+                def replace_release(*command):
+                    candidate = signing.run(["git", *command]).strip()
+                    signing.run(["git", "update-ref", "HEAD", candidate])
+                    for tag in tags:
+                        signing.run(["git", "tag", "-d", tag])
+                        signing.run(["git", "tag", "-s", tag, candidate, "-m", "Release"])
+                        signing.verify_tag(tag, candidate)
+                    return candidate
+
+                def restore_release():
+                    signing.run(["git", "update-ref", "HEAD", commit])
+                    for tag, tag_object in tag_objects.items():
+                        signing.run(["git", "update-ref", "refs/tags/" + tag, tag_object])
+                    signing.verify_release("v9.9.9")
+
+                # Signatures, range and tag targets pass before the exact-history
+                # gate rejects a wrong subject or a second commit.
+                for subject, base in [("Release v9.9.9 unexpected suffix", parent), ("Release v9.9.9", commit)]:
+                    with self.subTest(subject=subject, base=base):
                         try:
-                            release = commit
-                            if wrong_subject == "release":
-                                release = signing.run(
-                                    ["git", "commit-tree", "-S", release_tree, "-p", parent,
-                                     "-m", "Release v9.9.9 unexpected suffix"]).strip()
-                                for tag in tags:
-                                    signing.run(["git", "tag", "-d", tag])
-                                    signing.run(["git", "tag", "-s", tag, release, "-m", "Release"])
-                            candidate = signing.run(
-                                ["git", "commit-tree", "-S", development_tree, "-p", release,
-                                 "-m", "Unexpected development subject" if wrong_subject == "development"
-                                 else "New iteration"]).strip()
-                            signing.run(["git", "update-ref", "HEAD", candidate])
-                            # Baseline, signatures, range and tag targets must pass
-                            # before the exact-subject gate rejects this history.
-                            baseline = signing.release_baseline()
-                            signing.run(["git", "merge-base", "--is-ancestor", baseline, "HEAD"])
-                            self.assertIn(release, signing.run(["git", "rev-list", baseline + "..HEAD"]).splitlines())
-                            self.assertEqual(signing.run(["git", "rev-parse", "HEAD~1"]).strip(), release)
+                            replace_release("commit-tree", "-S", release_tree, "-p", base, "-m", subject)
                             signing.verify_commit("HEAD")
-                            signing.verify_commit("HEAD~1")
-                            for tag in tags:
-                                signing.verify_tag(tag, release)
                             with self.assertRaisesRegex(signing.SigningError,
-                                                        "Expected a tagged release commit followed by the development commit"):
+                                                        "Expected exactly one tagged release commit after the baseline"):
                                 signing.verify_release("v9.9.9")
                         finally:
-                            signing.run(["git", "update-ref", "HEAD", development])
-                            for tag, tag_object in tag_objects.items():
-                                signing.run(["git", "update-ref", "refs/tags/" + tag, tag_object])
-                        signing.verify_release("v9.9.9")
-                unsigned_development = signing.run(
-                    ["git", "-c", "commit.gpgsign=false", "commit-tree", development_tree,
-                     "-p", commit, "-m", "New iteration"]).strip()
-                signing.run(["git", "update-ref", "HEAD", unsigned_development])
+                            restore_release()
+                replace_release("-c", "commit.gpgsign=false", "commit-tree", release_tree,
+                                "-p", parent, "-m", "Release v9.9.9")
                 with self.assertRaises(signing.SigningError):
                     signing.verify_commit("HEAD")
-                signing.verify_commit("HEAD~1")
-                for tag in tags:
-                    signing.verify_tag(tag, commit)
                 rejected_push()
-                signing.run(["git", "update-ref", "HEAD", development])
-                unsigned_release = signing.run(
-                    ["git", "-c", "commit.gpgsign=false", "commit-tree", release_tree,
-                     "-p", parent, "-m", "Release v9.9.9"]).strip()
-                signed_development = signing.run(
-                    ["git", "commit-tree", "-S", development_tree, "-p", unsigned_release,
-                     "-m", "New iteration"]).strip()
-                signing.run(["git", "update-ref", "HEAD", signed_development])
-                signing.verify_commit("HEAD")
-                with self.assertRaises(signing.SigningError):
-                    signing.verify_commit("HEAD~1")
-                for tag in tags:
-                    signing.run(["git", "tag", "-d", tag])
-                    signing.run(["git", "tag", "-s", tag, unsigned_release, "-m", "Release"])
-                    signing.verify_tag(tag, unsigned_release)
-                rejected_push()
-                signing.run(["git", "update-ref", "HEAD", development])
-                for tag, tag_object in tag_objects.items():
-                    signing.run(["git", "update-ref", "refs/tags/" + tag, tag_object])
-                for target, signed in [("HEAD~1", False), ("HEAD", True)]:
+                restore_release()
+                for target, signed in [("HEAD", False), ("HEAD~1", True)]:
                     signing.run(["git", "tag", "-d", tags[-1]])
                     signing.run(["git", "-c", "tag.gpgSign=false", "tag", "-s" if signed else "-a",
                                  tags[-1], target, "-m", "Invalid release tag"])
@@ -666,32 +641,28 @@ class SigningTests(unittest.TestCase):
                     if signed:
                         self.assertIn("Release tag " + tags[-1] + " points to an unexpected commit", result.stderr)
                 signing.run(["git", "tag", "-d", tags[-1]])
-                signing.run(["git", "tag", "-s", tags[-1], "HEAD~1", "-m", "Release"])
+                signing.run(["git", "tag", "-s", tags[-1], "HEAD", "-m", "Release"])
             # Public verification and pushing must work after credentials leave scope.
             del os.environ["RELEASE_GPG_PRIVATE_KEY_FILE"]
             del os.environ["RELEASE_GPG_PASSPHRASE"]
             signing.verify_release("v9.9.9")
-            before = signing.run(["git", "ls-remote", "origin"])
             hook = remote / "hooks/update"
-            try:
-                hook.write_text("#!/bin/sh\n"
-                                "if [ \"$1\" = refs/heads/main ]; then\n"
-                                "    echo controlled-main-update-rejection >&2\n"
-                                "    exit 1\n"
-                                "fi\n")
-                hook.chmod(0o700)
-                result = subprocess.run(["make", "push-release-commits"],
-                                        capture_output=True, text=True, timeout=60)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("controlled-main-update-rejection", result.stderr)
-                # The hook rejects only main. Without atomic push all four
-                # otherwise valid tag updates would be published here.
-                self.assertEqual(signing.run(["git", "ls-remote", "origin"]), before)
-            finally:
-                hook.unlink(missing_ok=True)
-            signing.run(["make", "push-release-commits"])
-            refs = signing.run(["git", "ls-remote", "origin"])
-            self.assertTrue(all("refs/tags/" + tag in refs for tag in tags))
+            hook.write_text("#!/bin/sh\n"
+                            "if [ \"$1\" = refs/tags/sdkv2/v9.9.9 ]; then\n"
+                            "    echo controlled-tag-rejection >&2\n"
+                            "    exit 1\n"
+                            "fi\n")
+            hook.chmod(0o700)
+            result = rejected_push()
+            # The hook rejects only one tag. Without atomic push the other three
+            # otherwise valid tag updates would be published here.
+            self.assertIn("controlled-tag-rejection", result.stderr)
+            hook.unlink()
+            signing.run(["make", "push-release-tags"])
+            refs = dict(line.split("\t")[::-1] for line in
+                        signing.run(["git", "ls-remote", "--refs", "origin"]).splitlines())
+            self.assertEqual(refs, {"refs/tags/" + tag: tag_object for tag, tag_object in tag_objects.items()} | {
+                "refs/tags/" + tags[-1]: signing.run(["git", "rev-parse", "refs/tags/" + tags[-1]]).strip()})
 
     def test_actions_human_operator_and_rerunner_use_pinned_signer(self):
         for actor, rerunner in [("approved-maintainer", ""), ("approved-maintainer", "other-maintainer")]:
@@ -700,13 +671,12 @@ class SigningTests(unittest.TestCase):
                 signing.run(["make", "-n", "create-release-commits", "version=v1.0.0"])
                 signing.run(["make", "create-release-commits", "version=v1.0.0"])
                 signing.verify_release("v1.0.0")
-                for commit in ["HEAD", "HEAD~1"]:
-                    self.assertEqual(signing.run(["git", "show", "-s", "--format=%cn <%ce>", commit]).strip(),
-                                     "ScyllaDB Publisher <publish.code@scylladb.com>")
+                self.assertEqual(signing.run(["git", "show", "-s", "--format=%cn <%ce>", "HEAD"]).strip(),
+                                 "ScyllaDB Publisher <publish.code@scylladb.com>")
                 remote = directory / "remote.git"
                 signing.run(["git", "init", "--bare", "--quiet", str(remote)])
                 signing.run(["git", "remote", "add", "origin", str(remote)])
-                signing.run(["make", "push-release-commits"])
+                signing.run(["make", "push-release-tags"])
 
     def test_release_rejects_missing_or_changed_baseline_before_credentials(self):
         with self.make_repository():
@@ -739,15 +709,15 @@ class SigningTests(unittest.TestCase):
             os.environ["RELEASE_BASE_COMMIT"] = signing.run(["git", "rev-parse", "HEAD"]).strip()
             signing.run(["make", "create-release-commits", "version=v1.0.0"])
             signing.verify_release("v1.0.0")
-            # The original baseline includes that earlier commit; both final
-            # commits and all tags still verify, but publication must be blocked.
+            # The original baseline includes that earlier commit; the release
+            # commit and all tags still verify, but publication must be blocked.
             os.environ["RELEASE_BASE_COMMIT"] = original_baseline
             with self.assertRaises(signing.SigningError):
                 signing.verify_release("v1.0.0")
             remote = Path("../remote.git")
             signing.run(["git", "init", "--bare", "--quiet", str(remote)])
             signing.run(["git", "remote", "add", "origin", str(remote.resolve())])
-            result = subprocess.run(["make", "push-release-commits"], capture_output=True, text=True, timeout=60)
+            result = subprocess.run(["make", "push-release-tags"], capture_output=True, text=True, timeout=60)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(signing.run(["git", "ls-remote", "origin"]), "")
 
@@ -769,10 +739,9 @@ class SigningTests(unittest.TestCase):
                              "GIT_CONFIG_COUNT=2",
                              "GIT_CONFIG_PARAMETERS=" + os.environ["GIT_CONFIG_PARAMETERS"] + " 'gpg.format'='ssh'",
                              "RELEASE_GPG_PASSPHRASE=" + self.password])
-                self.assertEqual(signing.run(["git", "log", "-1", "--format=%s"]).strip(), "New iteration")
+                self.assertEqual(signing.run(["git", "log", "-1", "--format=%s"]).strip(), "Release v8.8.8")
                 signing.verify_commit("HEAD")
-                signing.verify_commit("HEAD~1")
-                commit = signing.run(["git", "rev-parse", "HEAD~1"]).strip()
+                commit = signing.run(["git", "rev-parse", "HEAD"]).strip()
                 for tag in ["v8.8.8", "shared/v8.8.8", "sdkv1/v8.8.8", "sdkv2/v8.8.8"]:
                     signing.verify_tag(tag, commit)
                 self.assertEqual(dict(os.environ), before)
@@ -829,10 +798,9 @@ class SigningTests(unittest.TestCase):
     def test_pipeline_prepares_verifies_and_publishes_without_local_inputs(self):
         from test_pipeline import protected_environment, branch_policies
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        validation_job = workflow.split("\n  validation:\n", 1)[1].split("\n  release:\n", 1)[0]
         release_job = workflow.split("\n  release:\n", 1)[1]
         header = release_job.split("    steps:\n", 1)[0]
-        # Read only this job's inputs; validation supplies no environment or tools.
+        # Read only this job's inputs; the handoff supplies the merged release identity.
         job_env = dict(line.strip().split(": ", 1) for line in header.split("    env:\n", 1)[1].splitlines())
         def shell_step(name, job=release_job):
             steps = {block.split("\n", 1)[0]: block.split("\n", 1)[1]
@@ -848,10 +816,16 @@ class SigningTests(unittest.TestCase):
             return "\n".join(commands)
         with self.make_repository() as directory:
             baseline = os.environ["RELEASE_BASE_COMMIT"]
-            inputs = {"${{ inputs.release-version }}": ""}
+            expected_tree = release_pr.release_tree(baseline, "1.0.7")
+            inputs = {"v${{ needs.handoff.outputs.version }}": "v1.0.7", "${{ needs.handoff.outputs.base }}": baseline,
+                      "${{ needs.handoff.outputs.tree }}": expected_tree}
             os.environ.update({name: inputs.get(value, value.strip("'")) for name, value in job_env.items()})
             self.assertEqual(os.environ["GOTOOLCHAIN"], "local")
-            os.environ.update(GITHUB_SHA=baseline, RELEASE_PUBLICATION_OUTCOME="skipped",
+            # The merged commit is one ahead of the baseline that preparation starts from.
+            merged = signing.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                  "-c", "commit.gpgsign=false", "commit-tree", expected_tree, "-p", baseline,
+                                  "-m", "Release v1.0.7 (#7)"]).strip()
+            os.environ.update(GITHUB_SHA=merged, GITHUB_EVENT_NAME="push", RELEASE_PUBLICATION_OUTCOME="skipped",
                               GITHUB_STEP_SUMMARY=str(directory / "summary"),
                               GITHUB_ACTOR="approved-maintainer", GITHUB_TRIGGERING_ACTOR="other-maintainer",
                               CHECK_RELEASE_JOB_ENV="1")
@@ -866,7 +840,7 @@ class SigningTests(unittest.TestCase):
             remote = directory / "remote.git"
             signing.run(["git", "init", "--bare", "--quiet", str(remote)])
             signing.run(["git", "remote", "add", "origin", str(remote)])
-            signing.run(["git", "push", "origin", "HEAD:refs/heads/main"])
+            signing.run(["git", "push", "origin", merged + ":refs/heads/main"])
             signing.run(["bash", "-euo", "pipefail", "-c", shell_step("Select release version")])
             os.environ.update(line.split("=", 1) for line in Path(os.environ["GITHUB_ENV"]).read_text().splitlines())
             self.assertEqual(os.environ["RELEASE_VERSION"], "v1.0.7")
@@ -910,55 +884,58 @@ class SigningTests(unittest.TestCase):
             git.chmod(0o700)
             config_before = Path(".git/config").read_bytes()
             global_before = Path(os.environ["GIT_CONFIG_GLOBAL"]).read_bytes()
-            # Run the actual pre-approval shell without signing inputs or a saved
-            # baseline. It must derive the baseline from the dispatch instead.
-            validation_env = {key: value for key, value in os.environ.items()
-                              if not key.startswith("RELEASE_GPG_") and key != "RELEASE_BASE_COMMIT"}
-            validation_env["RELEASE_LOG_DIR"] = str(directory / "validation-logs")
-            with patch.dict(os.environ, validation_env, clear=True):
-                signing.run(["bash", "-euo", "pipefail", "-c",
-                             shell_step("Validate pipeline and release target", validation_job)])
-            # A policy failure blocks preflight. A change after a passing preflight
-            # also blocks the protected job before it can prepare signed history.
-            for index, job in enumerate((validation_job, release_job)):
-                with patch.dict(os.environ, {"INVALID_APPROVAL": "1",
-                                             "RELEASE_LOG_DIR": str(directory / f"invalid-approval-{index}")}):
-                    result = subprocess.run(["bash", "-euo", "pipefail", "-c",
-                                             shell_step("Validate pipeline and release target", job)],
-                                            capture_output=True, text=True, timeout=60)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("Disable administrator bypass", result.stderr)
-                self.assertEqual(signing.run(["git", "rev-parse", "HEAD"]).strip(), baseline)
-                self.assertEqual(signing.run(["git", "ls-remote", "--tags", "origin"]), "")
+            # A policy change after validation blocks the protected job before it
+            # can prepare signed history.
+            with patch.dict(os.environ, {"INVALID_APPROVAL": "1",
+                                         "RELEASE_LOG_DIR": str(directory / "invalid-approval")}):
+                result = subprocess.run(["bash", "-euo", "pipefail", "-c",
+                                         shell_step("Validate pipeline and release target")],
+                                        capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Disable administrator bypass", result.stderr)
+            self.assertEqual(signing.run(["git", "rev-parse", "HEAD"]).strip(), baseline)
+            self.assertEqual(signing.run(["git", "ls-remote", "--tags", "origin"]), "")
             for name in ["Validate pipeline and release target", "Prepare signed release"]:
                 signing.run(["bash", "-euo", "pipefail", "-c", shell_step(name)])
-            self.assertEqual(signing.run(["git", "ls-remote", "origin", "refs/heads/main"]).split()[0], baseline)
+            self.assertEqual(signing.run(["git", "ls-remote", "origin", "refs/heads/main"]).split()[0], merged)
             self.assertEqual(signing.run(["git", "ls-remote", "--tags", "origin"]), "")
             self.assertFalse(published.exists())
             # Public verification, publication, and reporting receive no signing inputs.
             for key in list(os.environ):
                 if key.startswith("RELEASE_GPG_"):
                     del os.environ[key]
+            # A tag that differs from the merged pull request must not be published.
+            with patch.dict(os.environ, {"RELEASE_TREE": signing.run(["git", "rev-parse", baseline + "^{tree}"]).strip(),
+                                         "RELEASE_LOG_DIR": str(directory / "wrong-tree")}):
+                result = subprocess.run(["bash", "-euo", "pipefail", "-c",
+                                         shell_step("Verify prepared history with public key only")],
+                                        capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("differs from the merged release PR", result.stderr)
             signing.run(["bash", "-euo", "pipefail", "-c", shell_step("Verify prepared history with public key only")])
             signing.run(["bash", "-euo", "pipefail", "-c", shell_step("Record release result")])
             self.assertIn("publication skipped", (directory / "summary").read_text())
             with patch.dict(os.environ, {"GITHUB_WORKFLOW_REF": (
                     "scylladb/alternator-client-golang/.github/workflows/release-dry-run.yml@refs/heads/main")}):
-                blocked = subprocess.run(["make", "push-release-commits"], capture_output=True, text=True, timeout=60)
+                blocked = subprocess.run(["make", "push-release-tags"], capture_output=True, text=True, timeout=60)
             self.assertNotEqual(blocked.returncode, 0)
-            self.assertIn("require the Release pipeline dispatched from main", blocked.stderr)
-            # Fail after the atomic push, leaving refs published without notes.
+            self.assertIn("require the Release pipeline on main", blocked.stderr)
+            # Fail after the atomic push, leaving tags published without notes.
             with patch.dict(os.environ, {"GH_TOKEN": "fixture-publication-token", "FAIL_RELEASE_CREATE": "1"}):
                 failed = subprocess.run(["bash", "-euo", "pipefail", "-c", shell_step("Publish verified release")],
                                         capture_output=True, text=True, timeout=60)
             self.assertNotEqual(failed.returncode, 0)
             self.assertFalse(published.exists())
             self.assertTrue(authenticated.exists())
-            development = signing.run(["git", "rev-parse", "HEAD"]).strip()
+            release = signing.run(["git", "rev-parse", "HEAD"]).strip()
+            # An earlier release starts the generated notes even though main does not contain it.
+            earlier = signing.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                   "-c", "commit.gpgsign=false", "commit-tree", expected_tree, "-m", "Release v1.0.6"]).strip()
+            signing.run([real_git, "push", "origin", earlier + ":refs/tags/v1.0.6"])
             before_retry = signing.run(["git", "ls-remote", "origin"])
 
             def rerun(attempt):
-                # A restarted job has a fresh checkout of the original dispatch,
+                # A restarted job has a fresh checkout of the release baseline,
                 # no local prepared state, and no signing inputs.
                 checkout = directory / f"attempt-{attempt}"
                 signing.run(["git", "clone", "--quiet", "--branch", "main", str(remote), str(checkout)])
@@ -966,27 +943,18 @@ class SigningTests(unittest.TestCase):
                 try:
                     os.chdir(checkout)
                     signing.run(["git", "checkout", "--detach", baseline])
-                    env = {**os.environ, "RELEASE_VERSION": "", "RELEASE_RESUME_COMMIT": "",
+                    env = {**os.environ, "RELEASE_RESUME_COMMIT": "",
                            "GITHUB_ENV": str(directory / f"env-{attempt}"),
                            "GITHUB_STEP_SUMMARY": str(directory / f"summary-{attempt}"),
                            "RELEASE_LOG_DIR": str(directory / f"logs-{attempt}")}
-                    env.pop("RELEASE_BASE_COMMIT", None)
                     with patch.dict(os.environ, env, clear=True):
                         self.assertFalse(any(key.startswith("RELEASE_GPG_") for key in os.environ))
                         signing.run(["bash", "-euo", "pipefail", "-c", shell_step("Select release version")])
                         os.environ.update(line.split("=", 1) for line in Path(os.environ["GITHUB_ENV"]).read_text().splitlines())
                         self.assertEqual(os.environ["RELEASE_VERSION"], "v1.0.7")
-                        self.assertEqual(os.environ["RELEASE_RESUME_COMMIT"], development)
-                        # Re-run all jobs must also pass the read-only validation
-                        # gate while leaving its checkout at the dispatch SHA.
-                        with patch.dict(os.environ, {"RELEASE_LOG_DIR": str(directory / f"validation-{attempt}")}):
-                            signing.run(["bash", "-euo", "pipefail", "-c",
-                                         shell_step("Validate pipeline and release target", validation_job)])
-                        self.assertEqual(signing.run(["git", "rev-parse", "HEAD"]).strip(), baseline)
+                        self.assertEqual(os.environ["RELEASE_RESUME_COMMIT"], release)
                         signing.run(["bash", "-euo", "pipefail", "-c", shell_step("Validate pipeline and release target")])
-                        os.environ.update(line.split("=", 1) for line in Path(os.environ["GITHUB_ENV"]).read_text().splitlines())
-                        self.assertEqual(os.environ["RELEASE_BASE_COMMIT"], baseline)
-                        self.assertEqual(signing.run(["git", "rev-parse", "HEAD"]).strip(), development)
+                        self.assertEqual(signing.run(["git", "rev-parse", "HEAD"]).strip(), release)
                         # The workflow skips preparation. Run the exact remaining
                         # shells with no token: a second push would fail the Git
                         # credential wrapper's assertion.
@@ -999,6 +967,7 @@ class SigningTests(unittest.TestCase):
                     os.chdir(original)
 
             rerun(2)
+            self.assertIn("--notes-start-tag v1.0.6", published.read_text())
             self.assertEqual(signing.run(["git", "ls-remote", "origin"]), before_retry)
             # Lost responses or failure uploading logs after publication must
             # also be recoverable without overwriting operator-edited notes.
@@ -1017,21 +986,18 @@ class SigningTests(unittest.TestCase):
                              {name + "-" + stream + ".log" for name in
                               ("version", "target", "prepare", "verify", "summary", "publish")
                               for stream in ("stdout", "stderr")})
-            # Dispatching the same version again must fail before preparing or
-            # publishing anything, even when main is the new development commit.
+            # Publishing the same version from another run must fail before
+            # preparing or publishing anything.
             before = signing.run(["git", "ls-remote", "origin"])
-            repeat_env = {key: value for key, value in os.environ.items()
-                          if key != "RELEASE_BASE_COMMIT" and not key.startswith("RELEASE_GPG_")}
-            repeat_env["GITHUB_SHA"] = signing.run(["git", "rev-parse", "HEAD"]).strip()
-            repeat_env["GITHUB_RUN_ID"] = "67890"
+            self.assertEqual(signing.run(["git", "ls-remote", "origin", "refs/heads/main"]).split()[0], merged)
+            repeat_env = {key: value for key, value in os.environ.items() if not key.startswith("RELEASE_GPG_")}
+            repeat_env.update(GITHUB_RUN_ID="67890", RELEASE_LOG_DIR=str(directory / "repeat-dispatch"))
             with patch.dict(os.environ, repeat_env, clear=True):
-                for index, job in enumerate((validation_job, release_job)):
-                    os.environ["RELEASE_LOG_DIR"] = str(directory / f"repeat-dispatch-{index}")
-                    result = subprocess.run(["bash", "-euo", "pipefail", "-c",
-                                             shell_step("Validate pipeline and release target", job)],
-                                            capture_output=True, text=True, timeout=60)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("A release tag already exists remotely", result.stderr)
+                result = subprocess.run(["bash", "-euo", "pipefail", "-c",
+                                         shell_step("Validate pipeline and release target")],
+                                        capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("A release tag already exists remotely", result.stderr)
             self.assertEqual(signing.run(["git", "ls-remote", "origin"]), before)
 
             # The existing publication helper can complete GitHub release
@@ -1054,11 +1020,10 @@ class SigningTests(unittest.TestCase):
             self.assertEqual(signing.run(["git", "ls-remote", "origin"]), before)
 
             # Later work on main does not prevent recovering the original run.
-            signing.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                         "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Later work"])
-            with patch.dict(os.environ, {"GH_TOKEN": "fixture-publication-token"}):
-                signing.run(["git", "-c", "credential.helper=", "-c",
-                             "credential.helper=!gh auth git-credential", "push", "origin", "HEAD:refs/heads/main"])
+            later = signing.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                 "-c", "commit.gpgsign=false", "commit-tree", expected_tree, "-p", merged,
+                                 "-m", "Later work"]).strip()
+            signing.run([real_git, "push", "origin", later + ":refs/heads/main"])
             advanced = signing.run(["git", "ls-remote", "origin"])
             rerun(4)
             self.assertEqual(signing.run(["git", "ls-remote", "origin"]), advanced)
@@ -1071,15 +1036,15 @@ class SigningTests(unittest.TestCase):
             signing.run(["git", "init", "--bare", "--quiet", str(remote)])
             signing.run(["git", "remote", "add", "origin", str(remote)])
             signing.run(["make", "create-release-commits", "version=v1.0.7"])
-            development = signing.run(["git", "rev-parse", "HEAD"]).strip()
-            signing.run(["git", "push", "--atomic", "origin", "HEAD:refs/heads/main", "--tags"])
-            os.environ.update(GITHUB_SHA=baseline, RELEASE_VERSION="v1.0.7", RELEASE_RESUME_COMMIT=development)
+            release = signing.run(["git", "rev-parse", "HEAD"]).strip()
+            signing.run(["git", "push", "--atomic", "origin", baseline + ":refs/heads/main", "--tags"])
+            os.environ.update(RELEASE_VERSION="v1.0.7", RELEASE_RESUME_COMMIT=release)
             with patch.object(pipeline, "existing_release", return_value=None):
                 pipeline.verify_resume()
                 for env, message in [({"GITHUB_RUN_ID": "99999"}, "does not match this release run"),
                                      ({"RELEASE_VERSION": "v1.0.8"}, "does not match this release run"),
-                                     ({"GITHUB_SHA": signing.run(["git", "rev-parse", baseline + "~1"]).strip()},
-                                      "does not follow the dispatched baseline")]:
+                                     ({"RELEASE_BASE_COMMIT": signing.run(["git", "rev-parse", baseline + "~1"]).strip()},
+                                      "does not follow the release baseline")]:
                     with self.subTest(env=env), patch.dict(os.environ, env), \
                             self.assertRaisesRegex(signing.SigningError, message):
                         pipeline.verify_resume()
@@ -1094,33 +1059,21 @@ class SigningTests(unittest.TestCase):
                 finally:
                     signing.run(["git", "--git-dir", str(remote), "update-ref", tag, original_object])
 
-                try:
-                    signing.run(["git", "--git-dir", str(remote), "update-ref", "refs/heads/main", baseline])
-                    with self.assertRaises(signing.SigningError):
-                        pipeline.verify_resume()
-                    # A fresh job must also reject the orphaned tagged release,
-                    # rather than treating the rewound main as an unpublished run.
-                    checkout = directory / "rewound"
-                    signing.run(["git", "clone", "--quiet", "--branch", "main", str(remote), str(checkout)])
-                    original = Path.cwd()
-                    try:
-                        os.chdir(checkout)
-                        with self.assertRaisesRegex(signing.SigningError, "Incomplete or multiple publication checkpoints"):
-                            pipeline.select_version()
-                    finally:
-                        os.chdir(original)
-                finally:
-                    signing.run(["git", "--git-dir", str(remote), "update-ref", "refs/heads/main", development])
-
+                # Another commit claiming this run makes the checkpoint ambiguous;
+                # an unsigned replacement is never accepted.
                 unsigned = signing.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                                         "-c", "commit.gpgsign=false", "commit-tree", "HEAD^{tree}", "-p", "HEAD~1",
-                                        "-m", "New iteration", "-m", "Release-Run: " + os.environ["GITHUB_RUN_ID"]]).strip()
+                                        "-m", "Release v1.0.7", "-m", "Release-Run: " + os.environ["GITHUB_RUN_ID"]]).strip()
                 try:
                     signing.run(["git", "update-ref", "refs/remotes/origin/main", unsigned])
-                    with patch.dict(os.environ, {"RELEASE_RESUME_COMMIT": unsigned}), self.assertRaises(signing.SigningError):
+                    with self.assertRaisesRegex(signing.SigningError, "Invalid or multiple publication checkpoints"):
+                        pipeline.select_version()
+                    with patch.object(pipeline, "published_run", return_value=(unsigned, "v1.0.7")), \
+                            patch.dict(os.environ, {"RELEASE_RESUME_COMMIT": unsigned}), \
+                            self.assertRaises(signing.SigningError):
                         pipeline.verify_resume()
                 finally:
-                    signing.run(["git", "update-ref", "refs/remotes/origin/main", development])
+                    signing.run(["git", "update-ref", "refs/remotes/origin/main", baseline])
 
             with patch.object(pipeline, "existing_release", side_effect=signing.SigningError("Conflicting GitHub release")), \
                     self.assertRaisesRegex(signing.SigningError, "Conflicting GitHub release"):
@@ -1160,12 +1113,13 @@ class SigningTests(unittest.TestCase):
                 blocked = subprocess.run(["make", "create-release-commits", "version=v1.0.7"],
                                          capture_output=True, text=True, timeout=60)
                 self.assertNotEqual(blocked.returncode, 0)
-                self.assertIn("require the Release pipeline dispatched from main", blocked.stderr)
+                self.assertIn("require the Release pipeline on main", blocked.stderr)
             self.assertEqual(signing.run(["git", "for-each-ref"]), before)
             self.assertEqual(signing.run(["git", "rev-parse", "HEAD"]).strip(), baseline)
             self.assertEqual(signing.run(["git", "ls-remote", "--tags", "origin"]), "")
             for module in ("sdkv1", "sdkv2"):
-                self.assertEqual(Path(module, "go.mod").read_text(), "release\n")
+                self.assertEqual(Path(module, "go.mod").read_text(), MANIFEST.replace("v0.9.0", "v1.2.0"))
+            self.assertEqual(Path("scripts/release/version").read_text(), "1.2.0\n")
             summary = (directory / "preview-summary").read_text()
             self.assertIn("Unsigned release preview prepared: `v1.2.0`", summary)
             self.assertNotIn("signatures verified", summary)
@@ -1179,7 +1133,7 @@ class SigningTests(unittest.TestCase):
                 text = "module github.com/scylladb/alternator-client-golang/" + module + "\n\ngo 1.26.0\n"
                 source = "package " + module + "\n"
                 if module != "shared":
-                    text += ("\nrequire github.com/scylladb/alternator-client-golang/shared v0.0.0\n"
+                    text += ("\nrequire github.com/scylladb/alternator-client-golang/shared v0.0.0\n\n"
                              "replace github.com/scylladb/alternator-client-golang/shared => ../shared\n")
                     source += 'import "github.com/scylladb/alternator-client-golang/shared"\nvar Version = shared.Version\n'
                 else:
@@ -1206,17 +1160,19 @@ class SigningTests(unittest.TestCase):
             for module in ("sdkv1", "sdkv2"):
                 manifest = Path(module, "go.mod").read_text()
                 self.assertIn("shared v1.0.7", manifest)
-                self.assertNotIn("replace ", manifest)
+                self.assertIn("=> ../shared", manifest)
             # Discard only the disposable preview before exercising signed preparation.
             signing.run(["git", "restore", "."])
+            expected = release_pr.release_tree("HEAD", "1.0.7")
             signing.run(["make", "create-release-commits", "version=v1.0.7"])
             signing.verify_release("v1.0.7")
             signing.run(["go", "build", "./shared/...", "./sdkv1/...", "./sdkv2/..."])
             for module in ["sdkv1", "sdkv2"]:
                 released = signing.run(["git", "show", "v1.0.7:" + module + "/go.mod"])
                 self.assertIn("shared v1.0.7", released)
-                self.assertNotIn("replace ", released)
-                self.assertIn("=> ../shared", Path(module, "go.mod").read_text())
+                self.assertIn("=> ../shared", released)
+            # The real go command must produce exactly what the release PR contains.
+            release_pr.verify_tags("1.0.7", os.environ["RELEASE_BASE_COMMIT"], expected)
             self.assertEqual(signing.run(["git", "status", "--porcelain"]), "")
 
     def test_go_release_validates_before_signing(self):
@@ -1367,7 +1323,7 @@ class DiagnosticTests(unittest.TestCase):
                 if command[1] == "rev-list":
                     return "development\nrelease\n"
                 self.assertEqual(command[:2], ["git", "rev-parse"])
-                return "release" if command[2] == "HEAD~1" else target
+                return "release" if command[2] == "HEAD^{commit}" else target
             with self.subTest(target=target), \
                     patch.object(signing, "release_baseline", return_value="baseline"), \
                     patch.object(signing, "verify_commit"), patch.object(signing, "run", side_effect=run), \
@@ -1510,14 +1466,14 @@ class ReleaseUserTests(unittest.TestCase):
     def test_local_release_commands_and_internal_recipes_are_rejected(self):
         with self.repository() as (directory, env):
             for target in ["create-release-commits", "_create-release-commits", "create-release-tags",
-                           "_create-release-tags", "push-release-commits"]:
+                           "_create-release-tags", "push-release-tags"]:
                 for flags in [[], ["-n"]]:
                     with self.subTest(target=target, flags=flags):
                         result = subprocess.run(["make", *flags, target], cwd=directory,
                                                 capture_output=True, text=True, timeout=60,
                                                 env={**env, "TEST_GH_USER": "someone-else"})
                         self.assertNotEqual(result.returncode, 0)
-                        self.assertIn("require the Release pipeline dispatched from main", result.stderr)
+                        self.assertIn("require the Release pipeline on main", result.stderr)
                         self.assertNotIn("signing.py exec", result.stdout)
 
     def test_incomplete_or_wrong_pipeline_context_is_rejected(self):
@@ -1525,13 +1481,13 @@ class ReleaseUserTests(unittest.TestCase):
             valid = {**env, "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
                      "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": "scylladb/alternator-client-golang",
                      "GITHUB_WORKFLOW_REF": "scylladb/alternator-client-golang/.github/workflows/release.yml@refs/heads/main"}
-            for key, value in [("GITHUB_ACTIONS", "false"), ("GITHUB_EVENT_NAME", "push"),
+            for key, value in [("GITHUB_ACTIONS", "false"), ("GITHUB_EVENT_NAME", "pull_request"),
                                ("GITHUB_REF", "refs/heads/untrusted"), ("GITHUB_WORKFLOW_REF", "another-workflow")]:
                 with self.subTest(key=key):
                     result = subprocess.run(["make", "release-check-user"], cwd=directory,
                                             env={**valid, key: value}, capture_output=True, text=True, timeout=60)
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("require the Release pipeline dispatched from main", result.stderr)
+                    self.assertIn("require the Release pipeline on main", result.stderr)
 
 
 if __name__ == "__main__":
