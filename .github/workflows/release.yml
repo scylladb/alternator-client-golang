@@ -52,6 +52,7 @@ jobs:
           name: release-landed
           path: ${{ runner.temp }}/landed/
           if-no-files-found: error
+          overwrite: true
 
   release:
     needs: handoff

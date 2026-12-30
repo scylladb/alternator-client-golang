@@ -362,7 +362,7 @@ class PipelineTests(unittest.TestCase):
         handoff = text.split("\n  handoff:\n", 1)[1].split("\n  release:\n", 1)[0]
         release = text.split("\n  release:\n", 1)[1]
         self.assertIn("    permissions:\n      actions: read\n      contents: read\n      pull-requests: read\n", handoff)
-        for forbidden in ("environment:", "secrets.", "needs:", "write"):
+        for forbidden in ("environment:", "secrets.", "needs:", ": write", "write-all"):
             self.assertNotIn(forbidden, handoff)
         header = release.split("    steps:\n", 1)[0]
         self.assertIn("    needs: handoff\n    if: needs.handoff.outputs.release == 'true'\n", header)
