@@ -1,63 +1,94 @@
 # Release pipeline
 
-The **Release** workflow on `main` handles signing, verification, Git publication,
-and GitHub release creation.
+Releases are published from a merged, version-only pull request. The **Release**
+workflow on `main` handles signing, verification, tag publication, and GitHub
+release creation. It never pushes to `main`: the signed release commit is published
+through its tags.
 The **Release dry run** workflow is independent and prepares an unsigned manifest
 preview without release credentials or deployment approval. Release Make entrypoints
 reject local use and reject the dry-run workflow. Verification commands and
 disposable test fixtures remain usable without publication access.
 
-Start a rehearsal from the Actions UI, or dispatch:
+## Releasing
 
-```sh
-gh workflow run release-dry-run.yml --ref main
-```
+1. Optionally start a rehearsal from the Actions UI, or dispatch:
 
-After a successful rehearsal, publish with:
+   ```sh
+   gh workflow run release-dry-run.yml --ref main -f release-version=v1.2.0
+   ```
 
-```sh
-gh workflow run release.yml --ref main
-```
+2. Make sure the modules on `main` are tidy. The release PR cannot carry dependency
+   changes, so its validation fails otherwise:
 
-Both workflows accept an optional `release-version` input. Leave it empty to
+   ```sh
+   make check-go-mod
+   ```
+
+   If it reports a difference, merge the result of `make update-go-mod` through an
+   ordinary pull request first. Dependency update PRs can leave stale checksums.
+3. From a clean checkout of current `main`, generate the version change and push it
+   to a `release/VERSION` branch of this repository (not a fork):
+
+   ```sh
+   git switch -c release/1.2.0 origin/main
+   python3 scripts/release/release_pr.py prepare --version 1.2.0
+   git commit -am 'Release 1.2.0'
+   git push origin release/1.2.0
+   ```
+
+   This writes the version to `scripts/release/version` and requires that version of
+   the `shared` module in `sdkv1/go.mod` and `sdkv2/go.mod`. Branch and
+   file omit the leading `v` that the tags and `go.mod` files have. The version must
+   be above the last released one.
+4. Open the pull request against `main`. Keep exactly one commit. **Release PR**
+   (`release-pr.yml`) recomputes the change from the base revision and rejects any
+   other difference. On that exact commit, without release credentials, it checks
+   the live approval configuration, unused tags and GitHub release, and tidy modules,
+   then runs the release-tool tests, build, lint, unit and integration tests.
+5. After approval and a successful **Release PR validation** job, use **Squash and
+   merge**. `main` requires signed commits, which GitHub's rebase merge does not
+   create. If `main` advanced, update the branch and let validation run again first.
+6. The merge starts **Release**. Its `handoff` job checks the PR, the exact merged
+   source, and the successful validation of that PR head. The `release` job waits for
+   approval of environment `release`, then repeats those checks on a fresh runner,
+   signs, and publishes.
+
+`main` keeps the last released version, so there is no development version to reopen
+and `release_pr.py prepare-next` is refused. `main` may advance during publication
+without affecting the release.
+
+If a merged release never started publishing, dispatch **Release** from `main` with
+the PR number: `gh workflow run release.yml --ref main -f pr=123`.
+
+The published modules keep `replace github.com/scylladb/alternator-client-golang/shared
+=> ../shared`. Go applies `replace` only in the main module, so consumers ignore it
+and resolve the required `shared` version from its tag. Without it, neither the pull
+request nor `main` could build or tidy before that tag exists.
+
+## Dry run
+
+The dry run accepts an optional `release-version` input. Leave it empty to
 automatically increment the patch component of the highest stable root version
-tag fetched from the repository: `v1.0.6` becomes `v1.0.7`. To choose an exact
-version, pass the same value to the dry run and release:
-
-```sh
-gh workflow run release-dry-run.yml --ref main -f release-version=v1.1.0
-gh workflow run release.yml --ref main -f release-version=v1.1.0
-```
-
+tag fetched from the repository: `v1.0.6` becomes `v1.0.7`.
 Explicit versions use the existing Go version validation and do not require a
 stable root tag. Automatic selection compares versions numerically and ignores
 module-prefixed, prerelease, and build-metadata tags. A missing stable root tag or
 an unsupported major version blocks automatic selection. The same version
-is used for all four release tags. Each job independently calculates and records
-its selected version in the run summary before checking the release target.
-On a release rerun, a published signed checkpoint restores that run's original
-version instead of selecting the next patch.
-Dry runs do not reserve a version: when the input is empty, a later release uses
-the next patch available when it runs. Supply an explicit version to preview and
-publish that exact version. Both workflows share the repository release
-concurrency group.
+is used for all four release tags. A dry run does not reserve a version.
 
 Dry runs use only the default read-only checkout token. They do not select the
 `release` environment, reference signing secrets, supply a publishing token, or
 invoke the protected release job. They check the source and remote refs, run
 the tests, tidy dependencies, and edit the release manifests. The summary reports
 an unsigned preview; no commits, tags, pushes, or GitHub release are created.
-Signing-key access and signature verification belong to the actual release.
+Signing-key access and signature verification belong to the actual release. The dry
+run and the `release` job share the repository release concurrency group.
 
-Release dispatches first run validation on a separate runner with
-read-only repository access, no release environment, and no signing or publication
-credentials. Validation checks the live approval configuration and release target
-before running tests. Only successful validation makes the protected release job
-eligible for approval; failed, cancelled, or skipped validation prevents that job
-and its approval request. The sole maintainer, `dkropachev`, approves deployments
+The sole maintainer, `dkropachev`, approves deployments
 and may approve their own runs. The operator may differ from the publisher signing identity,
-including on reruns. No local keys, commits, or tags are required from operators.
-The workflow accepts new versions from `main`; historical retagging is unsupported.
+including on reruns. No local keys, signed release commits, or tags are required from
+operators. The workflow accepts new versions from `main`; historical retagging is
+unsupported.
 
 ## Environment and credentials
 
@@ -66,7 +97,7 @@ required reviewer and allows self-review. The required-reviewer and prevent-self
 checks are commented out until other people start working on the repository;
 restore the `drivers` team (ID `8797733`) and prevent self-review at that point.
 The environment disables administrator bypass and permits only the `main` branch.
-`pipeline.py` checks these remaining settings before requesting approval,
+`pipeline.py` checks these remaining settings on the release pull request,
 again before preparation, and again before publication. Validation has Actions read
 permission to inspect the remote configuration. It reports every mismatched setting
 and fails closed when the environment or branch policies cannot be read.
@@ -102,42 +133,42 @@ and passphrase. Upload credentials through stdin, never shell arguments or logs.
 
 ## Preparation and publication
 
-The validation job runs release-tool tests for every dispatch. Releases and
-dry runs also build, lint, and run unit and integration tests.
-These dependency executables never run on the protected
+Release PR validation and dry runs run release-tool tests, build, lint, and run unit
+and integration tests. These dependency executables never run on the protected
 release runner.
 
-Both jobs independently check out the exact dispatched commit. The protected
-release job uses a fresh GitHub-hosted runner and imports no validation artifacts,
+The protected release job starts from the parent of the merged commit and recreates
+the release change there. It uses a fresh GitHub-hosted runner and imports only the
+merged release's identity, which it verifies again; it uses no validation outputs,
 state, tool paths, or caches. Its Go setup disables caching and uses
 `GOTOOLCHAIN=local`; dependency requirements beyond the installed Go version fail
 instead of switching toolchains automatically. Runner images, pinned Actions,
 release helpers, and installed tools remain trusted. Filtered `go mod tidy` and
 `go mod edit` remain part of trusted manifest preparation.
 
-Before approval, validation checks environment protections, version syntax, the
-dispatched source commit, the current remote `main` tip, and absence of all four
-remote version tags and an existing GitHub release.
+Release PR validation checks environment protections, version syntax, and absence of
+all four remote version tags and an existing GitHub release.
 The protected release job repeats these checks before importing signing credentials
 because configuration and remote state can change while approval is pending.
 Signing-key and passphrase validation and signed history preparation require the
 approved job's environment secrets. Verification of the newly prepared history
 follows preparation in that job using only the public key.
 
-The workflow records the original commit as `RELEASE_BASE_COMMIT` before
-preparation and retains it across steps. Dependency tidying strips signing inputs
-and session configuration. Preparation updates and signs module manifests and
-checksums, creates a signed release commit and four signed annotated tags
-(`vX.Y.Z`, `shared/vX.Y.Z`, `sdkv1/vX.Y.Z`, `sdkv2/vX.Y.Z`), then signs the next
-development commit with local module replacements restored.
-Both signed commits record the GitHub Actions run ID in a
+The workflow passes the parent of the merged commit as `RELEASE_BASE_COMMIT` to every
+step. Dependency tidying strips signing inputs
+and session configuration; it must not change anything, because the pull request
+contains no such change. Preparation updates the version file and module manifests,
+then creates one signed release commit and four signed annotated tags
+(`vX.Y.Z`, `shared/vX.Y.Z`, `sdkv1/vX.Y.Z`, `sdkv2/vX.Y.Z`).
+The release commit records the GitHub Actions run ID in a
 `Release-Run` trailer so reruns can identify their own published history.
 
 A public-only step verifies every commit in `RELEASE_BASE_COMMIT..HEAD`, every tag
-signature and signed name, and their common release-commit target. The tagged
-release commit must immediately precede the development commit. The checkout
+signature and signed name, and their common release-commit target. The release commit
+must be the only commit after the baseline, and every tag must hold exactly the source
+of the merged pull request. The checkout
 must be clean. Publication rechecks the live environment and remote state, then
-pushes `main` and all four tags atomically without force. GitHub release creation
+pushes all four tags atomically without force. GitHub release creation
 runs explicitly in the same job, so it does not depend on a second workflow being
 triggered by a token-authenticated push.
 
@@ -178,32 +209,31 @@ failure preserves an existing nonzero command status.
 
 ## Recovery and rotation
 
-For runs dispatched with this workflow version, use **Re-run failed jobs** after
+Use **Re-run failed jobs** after
 a release failure. **Re-run all jobs** is supported too. Before a successful push,
-the job prepares the release again, provided `main` still matches the dispatch.
-After a successful push, it finds the signed release and development commits for
-the same Actions run ID, restores the original version, and verifies both commits
-against the original dispatched baseline and all four remote tag objects. The
-development commit must remain in remote `main`, even if later commits or
-releases have advanced it. The protected job then skips signing and pushing,
-creates the missing GitHub release, or preserves an existing matching release
+the job prepares the release again.
+After a successful push, it finds the signed release commit for
+the same Actions run ID through its tags and verifies it
+against the parent of the merged commit and all four remote tag objects, even if
+`main` has advanced. The protected job then skips signing and pushing,
+creates the missing GitHub release with notes since the previous stable tag, or preserves an existing matching release
 and its notes/assets. The normal environment approval and policy checks still
 apply. Log artifact names include the attempt number to avoid rerun collisions.
 
 Conflicting history, tag objects, versions or release metadata fail visibly.
-Starting a new dispatch with an existing version does not resume another run.
+Dispatching a release PR whose tags already exist does not resume another run.
 Runs dispatched before this update retain their original workflow and require
 manual recovery. If automatic recovery fails, inspect the failed run's original
-baseline, prepared commit IDs, and remote branch and tag object IDs.
-Atomic pushing prevents publishing only some of the five refs. A failure after
-that push can still leave published refs without a GitHub release. Never delete,
+baseline, prepared commit ID, and remote tag object IDs.
+Atomic pushing prevents publishing only some of the four tags. A failure after
+that push can still leave published tags without a GitHub release. Never delete,
 force-push, or replace published tags. Do not prepare the same version again when
 any version tag already exists. The `v1.0.0`–`v1.0.6` tags are lightweight and
 unsigned, so they fail the new signature verification gate. These existing tags
 remain unchanged; historical retagging is unsupported.
 
-If the refs were pushed but GitHub release creation failed, check out the prepared
-development commit recorded in the failed run's summary. Use the original full
+If the tags were pushed but GitHub release creation failed, check out the
+release commit recorded in the failed run's summary. Use the original full
 baseline SHA and selected version from that summary with the publication helper:
 
 ```sh
@@ -214,7 +244,7 @@ RELEASE_BASE_COMMIT=ORIGINAL_FULL_BASELINE_SHA RELEASE_VERSION=v1.0.7 \
 This requires GitHub write access through `gh`. It verifies the signed prepared
 history and all four remote tag objects before creating the missing GitHub release.
 It creates no commits or tags and does not push refs. A matching existing release
-keeps its notes and assets. Do not derive the baseline from a release tag's parent.
+keeps its notes and assets.
 
 All accepted versions create ordinary GitHub releases (`prerelease: false`),
 including suffix versions such as `v1.0.7-rc.1`. Publication preserves matching
@@ -243,5 +273,5 @@ checks in its release-tooling job on pull requests and pushes to `main`.
 
 These checks do not establish that live GitHub approval enforcement or the first
 approved signed release succeeded. After merging, run the credential-free dry run
-in Actions. For an actual release, observe validation completing before the
-approval request. No real release is published by the test suite.
+in Actions. For an actual release, observe the release PR validation and handoff
+completing before the approval request. No real release is published by the test suite.

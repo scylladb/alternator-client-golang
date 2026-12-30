@@ -13,13 +13,14 @@ REPOSITORY = "scylladb/alternator-client-golang"
 APPROVAL_TEAM = 8797733  # scylladb/drivers, an administrator of this repository.
 NUMBER = r"(?:0|[1-9][0-9]*)"
 IDENTIFIER = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+# These modules have no /vN suffix, so only Go major versions 0 and 1 apply.
+VERSION = r"v[01]\." + NUMBER + r"\." + NUMBER + r"(?:-" + IDENTIFIER + r"(?:\." + IDENTIFIER + r")*)?"
 
 
 def version():
     value = os.environ.get("RELEASE_VERSION", "")
     # Check before invoking Make: recursive Make variables can evaluate input.
-    # These modules have no /vN suffix, so only Go major versions 0 and 1 apply.
-    if not re.fullmatch(r"v[01]\." + NUMBER + r"\." + NUMBER + r"(?:-" + IDENTIFIER + r"(?:\." + IDENTIFIER + r")*)?", value):
+    if not re.fullmatch(VERSION, value):
         raise signing.SigningError("Expected a Go module version such as v1.0.7 or v1.0.7-rc.1, with major version 0 or 1.")
     return value
 
@@ -61,44 +62,33 @@ def run_marker():
 
 
 def published_run():
-    """Find this dispatch's signed checkpoint, never another run's version."""
+    """Find this run's published release commit, never another run's version."""
     if os.environ.get("GITHUB_WORKFLOW_REF") != REPOSITORY + "/.github/workflows/release.yml@refs/heads/main":
         return None
     marker = run_marker()
-    # Include tags so a checkpoint whose development commit was removed from
-    # main fails closed instead of selecting another patch for the same run.
+    # The release commit is reachable only through its tags.
     commits = signing.run(["git", "log", "--all", "--format=%H",
                            "--fixed-strings", "--grep=" + marker]).splitlines()
     matches = [commit for commit in commits
                if marker in signing.run(["git", "show", "-s", "--format=%B", commit]).splitlines()]
     if not matches:
         return None
-    subjects = {commit: signing.run(["git", "show", "-s", "--format=%s", commit]).strip()
-                for commit in matches}
-    releases = [commit for commit, subject in subjects.items() if subject.startswith("Release ")]
-    developments = [commit for commit, subject in subjects.items() if subject == "New iteration"]
-    if len(matches) != 2 or len(releases) != 1 or len(developments) != 1:
-        raise signing.SigningError("Incomplete or multiple publication checkpoints exist for this release run.")
-    commit = developments[0]
-    if signing.run(["git", "rev-parse", commit + "~1"]).strip() != releases[0]:
-        raise signing.SigningError("Publication checkpoint commits do not follow each other.")
-    return commit, subjects[releases[0]].removeprefix("Release ")
+    subjects = [signing.run(["git", "show", "-s", "--format=%s", commit]).strip() for commit in matches]
+    if len(matches) != 1 or not subjects[0].startswith("Release "):
+        raise signing.SigningError("Invalid or multiple publication checkpoints exist for this release run.")
+    return matches[0], subjects[0].removeprefix("Release ")
 
 
 def verify_resume():
-    """Verify a checkpoint against the original dispatch and current remote state."""
+    """Verify a checkpoint against the merged release PR and current remote state."""
     commit = os.environ["RELEASE_RESUME_COMMIT"]
-    baseline = signing.release_baseline(os.environ["GITHUB_SHA"])
+    baseline = signing.release_baseline()
     if published_run() != (commit, version()):
         raise signing.SigningError("Publication checkpoint does not match this release run and version.")
-    if signing.run(["git", "rev-parse", commit + "~2"]).strip() != baseline:
-        raise signing.SigningError("Publication checkpoint does not follow the dispatched baseline.")
+    if signing.run(["git", "rev-parse", commit + "~1"]).strip() != baseline:
+        raise signing.SigningError("Publication checkpoint does not follow the release baseline.")
     signing.verify_release(version(), baseline=baseline, head=commit)
     verify_remote_tags(version())
-    # Main may have advanced since publication or checkout. It must still contain
-    # the original development commit; recovery never rewinds or pushes main.
-    signing.run(["git", "fetch", "--no-tags", "origin", "refs/heads/main"])
-    signing.run(["git", "merge-base", "--is-ancestor", commit, "FETCH_HEAD"])
     existing_release(version())
 
 
@@ -176,14 +166,19 @@ def existing_release(release_version):
 
 
 def publish_release():
+    # release_pr imports this module's version rules.
+    import release_pr
     release_version = version()
     signing.verify_release(release_version)
     verify_remote_tags(release_version)
     if existing_release(release_version):
         print("GitHub release already published; preserving its notes and assets.")
         return
+    # Release commits are reachable only through tags, so GitHub cannot infer the previous one.
+    previous = release_pr.previous_tag(release_version.removeprefix("v"))
     signing.run(["gh", "release", "create", release_version, "--verify-tag",
-                 "--generate-notes", "--title", release_version])
+                 "--generate-notes", "--title", release_version,
+                 *(["--notes-start-tag", previous] if previous else [])])
 
 
 def verify_remote_tags(release_version):
@@ -197,14 +192,26 @@ def verify_remote_tags(release_version):
         raise signing.SigningError("Published tag objects must match the verified signed release before creating GitHub notes.")
 
 
-def check_unpublished_refs(release_version):
+def check_main():
     remote = signing.run(["git", "ls-remote", "--exit-code", "origin", "refs/heads/main"]).split()
-    baseline = signing.release_baseline(os.environ.get("RELEASE_BASE_COMMIT") or os.environ.get("GITHUB_SHA"))
-    if remote != [baseline, "refs/heads/main"]:
-        raise signing.SigningError("Main changed since dispatch; start a new release run from its current tip.")
+    if remote != [signing.release_baseline(os.environ.get("GITHUB_SHA")), "refs/heads/main"]:
+        raise signing.SigningError("Main changed since dispatch; start a new preview from its current tip.")
+
+
+def check_unpublished_tags(release_version):
     tags = ["refs/tags/" + prefix + release_version for prefix in ("", "shared/", "sdkv1/", "sdkv2/")]
     if signing.run(["git", "ls-remote", "--tags", "origin", *tags]).strip():
         raise signing.SigningError("A release tag already exists remotely; inspect publication state before retrying.")
+
+
+def check_candidate():
+    """Check a release PR's version and publication policy without release credentials."""
+    release_version = version()
+    if os.environ.get("GITHUB_REPOSITORY") != REPOSITORY:
+        raise signing.SigningError("Release pipeline must run in its own repository.")
+    check_remote_environment()
+    check_unpublished_tags(release_version)
+    check_release_absent(release_version)
 
 
 def check_publication():
@@ -212,7 +219,8 @@ def check_publication():
     if os.environ.get("RELEASE_RESUME_COMMIT"):
         verify_resume()
         return
-    check_unpublished_refs(release_version)
+    # Main may have advanced since the release PR merged; only its tags are published.
+    check_unpublished_tags(release_version)
     check_release_absent(release_version)
 
 
@@ -227,7 +235,8 @@ def check_preview():
         raise signing.SigningError("Checkout must match the dispatched main commit.")
     if signing.run(["git", "status", "--porcelain"]).strip():
         raise signing.SigningError("Release preview requires a clean checkout.")
-    check_unpublished_refs(release_version)
+    check_main()
+    check_unpublished_tags(release_version)
 
 
 def preview():
@@ -239,8 +248,8 @@ def preview():
     signing.run(["make", "update-go-mod"])
     for module in ("sdkv1", "sdkv2"):
         signing.run(["go", "-C", module, "mod", "edit",
-                     "-require=github.com/scylladb/alternator-client-golang/shared@" + release_version,
-                     "-dropreplace=github.com/scylladb/alternator-client-golang/shared"])
+                     "-require=github.com/scylladb/alternator-client-golang/shared@" + release_version])
+    Path("scripts/release/version").write_text(release_version.removeprefix("v") + "\n")
     signing.run(["git", "diff", "--check"])
     if (signing.run(refs_command) != original_refs
             or signing.run(["git", "rev-parse", "HEAD"]).strip() != os.environ["GITHUB_SHA"]):
@@ -265,8 +274,8 @@ def summary():
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as output:
         output.write(f"{mode}: `{release_version}`\n\n")
         output.write("Baseline: `" + signing.release_baseline() + "`\n\n")
-        output.write("Development commit: `" + signing.run(["git", "rev-parse", "HEAD"]).strip() + "`\n\n")
-        output.write("All prepared commits and four annotated tags verified with the repository signing key.\n")
+        output.write("Release commit: `" + signing.run(["git", "rev-parse", "HEAD"]).strip() + "`\n\n")
+        output.write("The release commit and four annotated tags verified with the repository signing key.\n")
 
 
 def main():
@@ -282,8 +291,10 @@ def main():
             preview()
         elif sys.argv[1:] == ["check"]:
             check_publication()
-            if signing.run(["git", "rev-parse", "HEAD"]).strip() != os.environ["GITHUB_SHA"]:
-                raise signing.SigningError("Checkout must match the dispatched main commit.")
+            if signing.run(["git", "rev-parse", "HEAD"]).strip() != signing.release_baseline():
+                raise signing.SigningError("Checkout must match the parent of the merged release PR.")
+        elif sys.argv[1:] == ["check-candidate"]:
+            check_candidate()
         elif sys.argv[1:] == ["check-publication"]:
             check_publication()
         elif sys.argv[1:] == ["publish-release"]:
@@ -291,7 +302,7 @@ def main():
         elif sys.argv[1:] == ["summary"]:
             summary()
         else:
-            raise signing.SigningError("Expected select-version, check-preview, preview, check-environment, check, check-publication, publish-release, or summary.")
+            raise signing.SigningError("Expected select-version, check-preview, preview, check-environment, check-candidate, check, check-publication, publish-release, or summary.")
         return 0
     except signing.SigningError as error:
         print(str(error), file=sys.stderr)

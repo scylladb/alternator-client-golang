@@ -445,11 +445,11 @@ def verify_release(tag, baseline=None, head="HEAD"):
     target = run(["git", "rev-parse", "refs/tags/" + tag + "^{commit}"]).strip()
     if target not in commits:
         raise SigningError(f"Release tag {tag} does not point to a newly prepared commit.")
-    if target != run(["git", "rev-parse", head + "~1"]).strip():
+    if target != run(["git", "rev-parse", head + "^{commit}"]).strip():
         raise SigningError(f"Release tag {tag} points to an unexpected prepared commit.")
-    if (run(["git", "show", "-s", "--format=%s", target]).strip() != "Release " + tag
-            or run(["git", "show", "-s", "--format=%s", head]).strip() != "New iteration"):
-        raise SigningError("Expected a tagged release commit followed by the development commit.")
+    if (len(commits) != 1 or run(["git", "show", "-s", "--format=%P", target]).strip() != baseline
+            or run(["git", "show", "-s", "--format=%s", target]).strip() != "Release " + tag):
+        raise SigningError("Expected exactly one tagged release commit after the baseline.")
     for name in (tag, "shared/" + tag, "sdkv1/" + tag, "sdkv2/" + tag):
         verify_tag(name, target)
 

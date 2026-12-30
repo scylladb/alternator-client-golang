@@ -21,7 +21,7 @@ define dl_bin
 endef
 
 # Keep private CLI inputs out of recursive flags before entering the helper.
-release_make_scope := $(filter create-release-commits create-release-tags push-release-commits,$(MAKECMDGOALS)) \
+release_make_scope := $(filter create-release-commits create-release-tags push-release-tags,$(MAKECMDGOALS)) \
   $(filter-out undefined,$(origin RELEASE_GPG_GIT_CONFIG_COUNT)) \
   $(foreach name,RELEASE_GPG_PRIVATE_KEY RELEASE_GPG_PRIVATE_KEY_FILE RELEASE_GPG_PASSPHRASE RELEASE_GPG_PASSPHRASE_FILE,$(filter command line,$(origin $(name))))
 ifneq ($(strip $(release_make_scope)),)
@@ -159,6 +159,15 @@ update-go-mod:
 	$(MAKE) -C ./sdkv1 update-go-mod
 	$(MAKE) -C ./sdkv2 update-go-mod
 
+.PHONY: check-go-mod
+# Releases do not tidy modules; merge the result of update-go-mod first.
+check-go-mod:
+	@set -eu; \
+	for module in shared sdkv1 sdkv2; do \
+		go -C $$module mod tidy -diff || { \
+			echo "$$module is not tidy; merge the result of 'make update-go-mod' through an ordinary pull request" >&2; exit 1; }; \
+	done
+
 .PHONY: upgrade-all-deps
 upgrade-all-deps:
 	$(MAKE) -C ./shared upgrade-all-deps
@@ -171,18 +180,21 @@ export RELEASE_VERSION = $(version)
 RELEASE_DRY_RUN = $(findstring n,$(filter-out -%,$(firstword $(MAKEFLAGS))))
 
 .PHONY: release-check-user
-# Release mutations run only in the protected, manually dispatched Release workflow.
+# Release mutations run only in the protected Release workflow on main.
 release-check-user:
 	+@set -eu; \
 	if [ "$${GITHUB_ACTIONS:-}" != true ] || \
-	   [ "$${GITHUB_EVENT_NAME:-}" != workflow_dispatch ] || \
 	   [ "$${GITHUB_REF:-}" != refs/heads/main ]; then \
-		echo "Release preparation and publication require the Release pipeline dispatched from main." >&2; \
+		echo "Release preparation and publication require the Release pipeline on main." >&2; \
 		exit 1; \
 	fi; \
 	case "$${GITHUB_WORKFLOW_REF:-}" in \
 	  "$${GITHUB_REPOSITORY:-}/.github/workflows/release.yml@refs/heads/main") ;; \
-	  *) echo "Release preparation and publication require the Release pipeline dispatched from main." >&2; exit 1;; \
+	  *) echo "Release preparation and publication require the Release pipeline on main." >&2; exit 1;; \
+	esac; \
+	case "$${GITHUB_EVENT_NAME:-}" in \
+	  push|workflow_dispatch) ;; \
+	  *) echo "Release preparation and publication require the Release pipeline on main." >&2; exit 1;; \
 	esac
 
 .PHONY: release-check-version
@@ -222,10 +234,10 @@ _create-release-commits: release-check-version
 	python3 scripts/release/signing.py check-baseline
 	@set -eu; VERSION=$$RELEASE_VERSION; \
 	for module in sdkv1 sdkv2; do \
-		( cd $$module && \
-			go mod edit -require=github.com/scylladb/alternator-client-golang/shared@$$VERSION && \
-			go mod edit -dropreplace github.com/scylladb/alternator-client-golang/shared ); \
+		( cd $$module && go mod edit -require=github.com/scylladb/alternator-client-golang/shared@$$VERSION ); \
 	done; \
+	printf '%s\n' "$${VERSION#v}" > scripts/release/version; \
+	git add scripts/release/version; \
 	for module in shared sdkv1 sdkv2; do \
 		git add "$$module/go.mod"; \
 		if [ -f "$$module/go.sum" ]; then git add "$$module/go.sum"; fi; \
@@ -234,12 +246,6 @@ _create-release-commits: release-check-version
 	git commit -S -m "Release $$VERSION" -m "Release-Run: $$GITHUB_RUN_ID"; \
 	python3 scripts/release/signing.py verify-commit HEAD
 	+$(MAKE) _create-release-tags
-	@set -eu; \
-	for module in sdkv1 sdkv2; do \
-		( cd $$module && go mod edit -replace=github.com/scylladb/alternator-client-golang/shared=../shared ); \
-	done; \
-	git add sdkv1/go.mod sdkv2/go.mod; \
-	git commit -S -m "New iteration" -m "Release-Run: $$GITHUB_RUN_ID"; \
 	python3 scripts/release/signing.py verify-release "$$RELEASE_VERSION"
 
 .PHONY: create-release-tags _create-release-tags
@@ -260,25 +266,22 @@ _create-release-tags: release-check-version
 		python3 scripts/release/signing.py verify-tag "$$tag" "$$commit"; \
 	done
 
-.PHONY: push-release-commits
-push-release-commits: release-check-user
+.PHONY: push-release-tags
+push-release-tags: release-check-user
 	@set -eu; \
 	if [ "$${GITHUB_WORKFLOW_REF:-}" != "$${GITHUB_REPOSITORY:-}/.github/workflows/release.yml@refs/heads/main" ]; then \
-		echo "Only the Release workflow may push release commits." >&2; exit 1; \
+		echo "Only the Release workflow may push release tags." >&2; exit 1; \
 	fi
 	@set -eu; \
-	LAST1=$$(git log -1 --pretty=%s); \
-	LAST2=$$(git log -2 --pretty=%s | tail -n 1); \
-	if [ "$$LAST1" != "New iteration" ]; then echo "Head commit must be 'New iteration'"; exit 1; fi; \
-	case "$$LAST2" in \
-	"Release "*) ;; \
-	*) echo "Second commit must be 'Release <version>'"; exit 1;; \
+	SUBJECT=$$(git log -1 --pretty=%s); \
+	case "$$SUBJECT" in \
+	"Release "?*) ;; \
+	*) echo "Head commit must be 'Release <version>'"; exit 1;; \
 	esac; \
-	VERSION=$${LAST2#"Release "}; \
-	if [ -z "$$VERSION" ]; then echo "Unable to parse version from release commit: $$LAST2"; exit 1; fi; \
+	VERSION=$${SUBJECT#"Release "}; \
 	python3 scripts/release/signing.py verify-release "$$VERSION"; \
 	git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
-		push --atomic origin HEAD:refs/heads/main \
+		push --atomic origin \
 		"refs/tags/shared/$$VERSION" "refs/tags/sdkv1/$$VERSION" \
 		"refs/tags/sdkv2/$$VERSION" "refs/tags/$$VERSION"
 

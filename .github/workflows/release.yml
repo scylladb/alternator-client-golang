@@ -1,85 +1,79 @@
 name: Release
 
+# Publishes a merged release/VERSION pull request. See scripts/release/SIGNING.md.
 on:
+  push:
+    branches: [main]
+    paths: [scripts/release/version]
   workflow_dispatch:
     inputs:
-      release-version:
-        description: 'Version to release, e.g. v1.1.0; leave empty for the next patch'
-        required: false
+      pr:
+        description: 'Merged release PR number, to recover a release that did not start publishing'
+        required: true
         type: string
-        default: ''
 
 permissions:
   contents: read
 
-concurrency:
-  group: repository-release
-  cancel-in-progress: false
-
 jobs:
-  validation:
-    if: github.ref == 'refs/heads/main'
+  handoff:
+    name: Verify merged release PR
+    if: github.repository == 'scylladb/alternator-client-golang' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     permissions:
-      contents: read
       actions: read
-    env:
-      PYTHONDONTWRITEBYTECODE: '1'
-      GOTOOLCHAIN: local
-      RELEASE_VERSION: ${{ inputs.release-version }}
+      contents: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.landing.outputs.release }}
+      version: ${{ steps.landing.outputs.version }}
+      base: ${{ steps.landing.outputs.base }}
+      tree: ${{ steps.landing.outputs.tree }}
     steps:
-      - name: Checkout validation source
+      - name: Checkout release tools
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Configure validation logs
-        run: echo "RELEASE_LOG_DIR=$RUNNER_TEMP/release-logs" >> "$GITHUB_ENV"
-
-      - name: Select release version
-        run: python3 scripts/release/capture.py version python3 scripts/release/pipeline.py select-version
-
-      - name: Install validation Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.work
-          cache-dependency-path: '**/go.sum'
-
-      - name: Validate pipeline and release target
+      - name: Verify the merged PR and its successful validation
+        id: landing
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release/capture.py target python3 scripts/release/pipeline.py check
+          RELEASE_PR: ${{ inputs.pr }}
+        run: python3 scripts/release/release_pr.py handoff "$RUNNER_TEMP/landed"
 
-      - name: Test release tooling
-        run: python3 scripts/release/capture.py tool-tests make test-release-signing
-
-      - name: Build, lint, and test
-        run: python3 scripts/release/capture.py validation make build check test-unit test-integration
-
-      - name: Upload sanitized validation logs
-        if: always()
+      - name: Retain the verified release identity
+        if: steps.landing.outputs.release == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: validation-logs-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/release-logs/
-          if-no-files-found: ignore
+          name: release-landed
+          path: ${{ runner.temp }}/landed/
+          if-no-files-found: error
+          overwrite: true
 
   release:
-    needs: validation
-    if: github.ref == 'refs/heads/main' && needs.validation.result == 'success'
+    needs: handoff
+    if: needs.handoff.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: release
+    # Serialize only credentialed work; ordinary pushes must not displace a waiting release.
+    concurrency:
+      group: repository-release
+      cancel-in-progress: false
     permissions:
       contents: write
       actions: read
+      pull-requests: read
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       GOTOOLCHAIN: local
-      RELEASE_VERSION: ${{ inputs.release-version }}
+      RELEASE_VERSION: v${{ needs.handoff.outputs.version }}
+      RELEASE_BASE_COMMIT: ${{ needs.handoff.outputs.base }}
+      RELEASE_TREE: ${{ needs.handoff.outputs.tree }}
     steps:
       - name: Checkout release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,6 +81,21 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Download the verified release identity
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-landed
+          path: ${{ runner.temp }}/landed
+
+      - name: Reverify the merged PR and its validation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PR: ${{ inputs.pr }}
+        run: python3 scripts/release/release_pr.py publish-input "$RUNNER_TEMP/landed"
+
+      - name: Start from the parent of the merged commit
+        run: git -c core.hooksPath=/dev/null checkout --detach "$RELEASE_BASE_COMMIT"
 
       - name: Configure release logs
         run: echo "RELEASE_LOG_DIR=$RUNNER_TEMP/release-logs" >> "$GITHUB_ENV"
@@ -108,7 +117,6 @@ jobs:
           # shellcheck disable=SC2016
           python3 scripts/release/capture.py target bash -euo pipefail -c '
             python3 scripts/release/pipeline.py check
-            echo "RELEASE_BASE_COMMIT=$GITHUB_SHA" >> "$GITHUB_ENV"
             if [ -n "${RELEASE_RESUME_COMMIT:-}" ]; then
               git checkout --detach "$RELEASE_RESUME_COMMIT"
             fi
@@ -129,10 +137,12 @@ jobs:
           # shellcheck disable=SC2016
           python3 scripts/release/capture.py verify bash -euo pipefail -c '
             python3 scripts/release/signing.py verify-release "$RELEASE_VERSION"
+            python3 scripts/release/release_pr.py verify-tags "${RELEASE_VERSION#v}" "$RELEASE_BASE_COMMIT" "$RELEASE_TREE"
             status=$(git status --porcelain)
             test -z "$status"
           '
 
+      # The signed release commit is published through its tags; main is not pushed.
       - name: Publish verified release
         id: publication
         env:
@@ -143,7 +153,7 @@ jobs:
           python3 scripts/release/capture.py publish bash -euo pipefail -c '
             python3 scripts/release/pipeline.py check-publication
             if [ -z "${RELEASE_RESUME_COMMIT:-}" ]; then
-              make push-release-commits
+              make push-release-tags
             fi
             python3 scripts/release/pipeline.py publish-release
           '

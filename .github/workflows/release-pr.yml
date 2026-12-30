@@ -1,0 +1,101 @@
+name: Release PR
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  candidate:
+    name: Check version-only change
+    if: startsWith(github.head_ref, 'release/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      target: ${{ steps.candidate.outputs.target }}
+      version: ${{ steps.candidate.outputs.version }}
+    steps:
+      - name: Checkout trusted base helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release PR
+        id: candidate
+        run: python3 scripts/release/release_pr.py validate-pr
+
+  checks:
+    name: Test and build release
+    needs: candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      GOTOOLCHAIN: local
+      RELEASE_VERSION: v${{ needs.candidate.outputs.version }}
+    steps:
+      - name: Checkout exact release PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.candidate.outputs.target }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Configure validation logs
+        run: echo "RELEASE_LOG_DIR=$RUNNER_TEMP/release-logs" >> "$GITHUB_ENV"
+
+      - name: Install validation Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.work
+          cache-dependency-path: '**/go.sum'
+
+      - name: Validate release target
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/capture.py target python3 scripts/release/pipeline.py check-candidate
+
+      - name: Require tidy modules
+        run: python3 scripts/release/capture.py prepare make check-go-mod
+
+      - name: Test release tooling
+        run: python3 scripts/release/capture.py tool-tests make test-release-signing
+
+      - name: Build, lint, and test
+        run: python3 scripts/release/capture.py validation make build check test-unit test-integration
+
+      - name: Upload sanitized validation logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: validation-logs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-logs/
+          if-no-files-found: ignore
+
+  validation:
+    # release_pr.py requires this exact job name before publication.
+    name: Release PR validation
+    needs: [candidate, checks]
+    if: always() && startsWith(github.head_ref, 'release/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all release checks
+        env:
+          CANDIDATE: ${{ needs.candidate.result }}
+          CHECKS: ${{ needs.checks.result }}
+        run: |
+          test "$CANDIDATE" = success
+          test "$CHECKS" = success

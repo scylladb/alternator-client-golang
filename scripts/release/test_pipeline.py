@@ -17,6 +17,7 @@ from urllib.parse import quote
 
 import capture
 import pipeline
+import release_pr
 import signing
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -85,11 +86,15 @@ class PipelineTests(unittest.TestCase):
         env = {"GITHUB_RUN_ID": "123", "GITHUB_WORKFLOW_REF": pipeline.REPOSITORY
                + "/.github/workflows/release.yml@refs/heads/main"}
         with patch.dict(os.environ, env, clear=True):
-            with patch.object(signing, "run", side_effect=["a" * 40, "New iteration\n\nRelease-Run: 1234\n"]):
+            with patch.object(signing, "run", side_effect=["a" * 40, "Release v1.0.7\n\nRelease-Run: 1234\n"]):
                 self.assertIsNone(pipeline.published_run())
-            with patch.object(signing, "run", side_effect=["a" * 40, "Release-Run: 123\n", "Release v1.0.7"]), \
-                    self.assertRaisesRegex(signing.SigningError, "Incomplete or multiple publication checkpoints"):
-                pipeline.published_run()
+            with patch.object(signing, "run", side_effect=["a" * 40, "Release-Run: 123\n", "Release v1.0.7"]):
+                self.assertEqual(pipeline.published_run(), ("a" * 40, "v1.0.7"))
+            for outputs in (["a" * 40, "Release-Run: 123\n", "Unrelated subject"],
+                            ["\n".join(("a" * 40, "b" * 40)), *["Release-Run: 123\n"] * 2, *["Release v1.0.7"] * 2]):
+                with self.subTest(outputs=outputs), patch.object(signing, "run", side_effect=outputs), \
+                        self.assertRaisesRegex(signing.SigningError, "Invalid or multiple publication checkpoints"):
+                    pipeline.published_run()
 
     def test_invalid_selected_versions_are_not_exported(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -106,18 +111,15 @@ class PipelineTests(unittest.TestCase):
     def test_dry_run_is_independent_of_credentialed_release_workflows(self):
         live = (ROOT / ".github/workflows/release.yml").read_text()
         dry = (ROOT / ".github/workflows/release-dry-run.yml").read_text()
-        for workflow in (live, dry):
-            self.assertIn("  workflow_dispatch:\n", workflow)
-            self.assertIn("      release-version:\n", workflow)
-            self.assertIn("        required: false\n", workflow)
-            self.assertIn("        default: ''\n", workflow)
-            inputs = workflow.split("    inputs:\n", 1)[1].split("\npermissions:", 1)[0]
-            self.assertEqual([line.strip() for line in inputs.splitlines()
-                              if line.startswith("      ") and not line.startswith("        ")],
-                             ["release-version:"])
-            self.assertIn("e.g. v1.1.0; leave empty for the next patch", inputs)
+        inputs = dry.split("    inputs:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual([line.strip() for line in inputs.splitlines()
+                          if line.startswith("      ") and not line.startswith("        ")],
+                         ["release-version:"])
+        for setting in ("        required: false\n", "        default: ''", "e.g. v1.1.0; leave empty for the next patch"):
+            self.assertIn(setting, inputs)
+        self.assertNotIn("release-version", live)
         self.assertNotIn("    uses: ./.github/workflows/", live)
-        self.assertIn("      RELEASE_VERSION: ${{ inputs.release-version }}", live)
+        self.assertIn("      RELEASE_VERSION: v${{ needs.handoff.outputs.version }}", live)
         self.assertIn("      RELEASE_VERSION: ${{ inputs.release-version }}", dry)
         self.assertIn("  contents: write", live)
         self.assertIn("  contents: read", dry)
@@ -129,9 +131,10 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("make build check test-unit test-integration", dry)
         self.assertNotIn("  workflow_call:", live)
         self.assertEqual({path.name for path in (ROOT / ".github/workflows").glob("release*.yml")},
-                         {"release.yml", "release-dry-run.yml"})
+                         {"release.yml", "release-pr.yml", "release-dry-run.yml"})
         for workflow in (live, dry):
-            self.assertIn("  group: repository-release\n  cancel-in-progress: false", workflow)
+            self.assertIn("  group: repository-release\n", workflow)
+            self.assertIn("  cancel-in-progress: false\n", workflow)
 
     def test_version_validation_precedes_make_evaluation_and_api_access(self):
         for value in ["$(shell touch injected)", "v1.0.7\nv1.0.8", "v01.0.7", "v1.0.7-01",
@@ -213,41 +216,57 @@ class PipelineTests(unittest.TestCase):
                 self.assertIn("Unable to read the remote release environment", errors.getvalue())
                 self.assertIn("Actions read access", errors.getvalue())
 
-    def test_publication_rejects_stale_main_existing_tags_and_releases(self):
+    def test_publication_rejects_existing_tags_and_releases_but_allows_advanced_main(self):
         baseline = "a" * 40
-        env = {"RELEASE_VERSION": "v1.0.7", "RELEASE_BASE_COMMIT": baseline,
+        env = {"RELEASE_VERSION": "v1.0.7", "RELEASE_BASE_COMMIT": baseline, "GITHUB_SHA": baseline,
                "GITHUB_REPOSITORY": pipeline.REPOSITORY}
-        for failure in [None, "stale", "tags", "release", "api"]:
-            def run(command):
-                if command[:2] == ["make", "release-check-version"]:
-                    return ""
-                if command[:3] == ["git", "ls-remote", "--exit-code"]:
-                    return ("b" * 40 if failure == "stale" else baseline) + "\trefs/heads/main\n"
-                if command[:3] == ["git", "ls-remote", "--tags"]:
-                    return "existing remote tag" if failure == "tags" else ""
-                self.fail("Unexpected command")
-            def api(path, paginate=False):
-                if failure == "api":
-                    raise signing.SigningError("API unavailable")
-                if path == "environments/release":
-                    return protected_environment()
-                if path.endswith("deployment-branch-policies"):
-                    return branch_policies()
-                self.assertTrue(paginate)
-                # Include a match on a later page, including draft releases.
-                return [[], [{"tag_name": "v1.0.7", "draft": True}]] if failure == "release" else [[]]
-            with self.subTest(failure=failure), patch.dict(os.environ, env, clear=True), \
-                    patch.object(signing, "run", side_effect=run), \
-                    patch.object(signing, "release_baseline", return_value=baseline), \
-                    patch.object(pipeline, "api", side_effect=api):
-                if failure:
-                    with self.assertRaises(signing.SigningError):
-                        pipeline.check_publication()
+        for check in (pipeline.check_candidate, pipeline.check_publication):
+            for failure in [None, "approval", "tags", "release", "api", "repository"]:
+                def run(command):
+                    if command[:2] == ["make", "release-check-version"]:
+                        return ""
+                    if command[:3] == ["git", "ls-remote", "--tags"]:
+                        self.assertEqual(command[4:], ["refs/tags/" + prefix + "v1.0.7"
+                                                       for prefix in ("", "shared/", "sdkv1/", "sdkv2/")])
+                        return "existing remote tag" if failure == "tags" else ""
+                    # Any query of main would fail here: it may have advanced.
+                    self.fail("Unexpected command")
+
+                def api(path, paginate=False):
+                    if failure == "api":
+                        raise signing.SigningError("API unavailable")
+                    if path == "environments/release":
+                        return {**protected_environment(), "can_admins_bypass": failure == "approval"}
+                    if path.endswith("deployment-branch-policies"):
+                        return branch_policies()
+                    self.assertTrue(paginate)
+                    # Include a match on a later page, including draft releases.
+                    return [[], [{"tag_name": "v1.0.7", "draft": True}]] if failure == "release" else [[]]
+
+                changes = {"GITHUB_REPOSITORY": "fork/repo"} if failure == "repository" else {}
+                with self.subTest(check=check.__name__, failure=failure), \
+                        patch.dict(os.environ, {**env, **changes}, clear=True), \
+                        patch.object(signing, "run", side_effect=run), patch.object(pipeline, "api", side_effect=api):
+                    if failure:
+                        with self.assertRaises(signing.SigningError):
+                            check()
+                    else:
+                        check()
+
+    def test_preview_requires_current_main(self):
+        baseline = "a" * 40
+        for remote in (baseline, "b" * 40):
+            with self.subTest(remote=remote), patch.dict(os.environ, {"GITHUB_SHA": baseline}, clear=True), \
+                    patch.object(signing, "run", return_value=remote + "\trefs/heads/main\n"), \
+                    patch.object(signing, "release_baseline", return_value=baseline):
+                if remote == baseline:
+                    pipeline.check_main()
                 else:
-                    pipeline.check_publication()
+                    with self.assertRaisesRegex(signing.SigningError, "Main changed since dispatch"):
+                        pipeline.check_main()
 
     def test_note_publication_verifies_remote_tags_and_preserves_existing_release(self):
-        for version in ("v1.0.7", "v1.0.7-rc.1"):
+        for version, previous in (("v1.0.7", "v1.0.6"), ("v1.0.7-rc.1", None)):
             refs = {"refs/tags/" + prefix + version: str(index) * 40
                     for index, prefix in enumerate(("", "shared/", "sdkv1/", "sdkv2/"), 1)}
             published = {"tag_name": version, "draft": False, "name": version, "prerelease": False}
@@ -263,7 +282,8 @@ class PipelineTests(unittest.TestCase):
                             remote["refs/tags/" + version] = "f" * 40
                         return "\n".join(value + "\t" + ref for ref, value in remote.items())
                     self.assertEqual(command, ["gh", "release", "create", version, "--verify-tag",
-                                               "--generate-notes", "--title", version])
+                                               "--generate-notes", "--title", version,
+                                               *(["--notes-start-tag", previous] if previous else [])])
                     return ""
                 release = dict(published)
                 if state == "draft":
@@ -275,6 +295,7 @@ class PipelineTests(unittest.TestCase):
                 with self.subTest(state=state), patch.dict(os.environ, {"RELEASE_VERSION": version}), \
                         patch.object(signing, "verify_release") as verify, \
                         patch.object(signing, "run", side_effect=run), \
+                        patch.object(release_pr, "previous_tag", return_value=previous) as start, \
                         patch.object(pipeline, "api", return_value=[[]] if state == "new" else [[release]],
                                      side_effect=signing.SigningError("API unavailable") if state == "api-error" else None):
                     if state in ("wrong-tag", "draft", "wrong-title", "prerelease", "api-error"):
@@ -285,6 +306,8 @@ class PipelineTests(unittest.TestCase):
                     verify.assert_called_once_with(version)
                     mutations = [command for command in commands if command[0] == "gh"]
                     self.assertEqual(len(mutations), int(state == "new"))
+                    if state == "new":
+                        start.assert_called_once_with(version[1:])
 
     def test_summary_reports_publication_outcome(self):
         for outcome, expected in [
@@ -322,92 +345,83 @@ class PipelineTests(unittest.TestCase):
             with self.subTest(status=status, output=output):
                 result = subprocess.run(["bash", "-euo", "pipefail", "-c", commands],
                                         env={**os.environ, "RELEASE_VERSION": "v1.0.7",
+                                             "RELEASE_BASE_COMMIT": "base", "RELEASE_TREE": "tree",
                                              "STATUS_EXIT": str(status), "STATUS_OUTPUT": output},
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, expected, result.stderr)
 
-    def test_release_workflow_scopes_signing_secrets_and_requires_validation(self):
+    @staticmethod
+    def steps(job):
+        return {block.split("\n", 1)[0]: block.split("\n", 1)[1] for block in job.split("      - name: ")[1:]}
+
+    def test_release_workflow_scopes_signing_secrets_and_publishes_merged_prs(self):
         text = (ROOT / ".github/workflows/release.yml").read_text()
-        self.assertNotIn("  push:", text)
-        validation = text.split("\n  validation:\n", 1)[1].split("\n  release:\n", 1)[0]
+        self.assertIn("  push:\n    branches: [main]\n    paths: [scripts/release/version]\n", text)
+        self.assertIn("    inputs:\n      pr:\n", text)
+        self.assertNotIn("pull_request_target", text)
+        handoff = text.split("\n  handoff:\n", 1)[1].split("\n  release:\n", 1)[0]
         release = text.split("\n  release:\n", 1)[1]
-        validation_header = validation.split("    steps:\n", 1)[0]
-        release_header = release.split("    steps:\n", 1)[0]
-        self.assertIn("    permissions:\n      contents: read\n      actions: read\n", validation_header)
-        self.assertNotIn("write", validation_header)
-        for forbidden in ("environment:", "secrets.", "needs:"):
-            self.assertNotIn(forbidden, validation)
-        validation_steps = {block.split("\n", 1)[0]: block.split("\n", 1)[1]
-                            for block in validation.split("      - name: ")[1:]}
-        for name, block in validation_steps.items():
-            self.assertEqual("GH_TOKEN:" in block, name == "Validate pipeline and release target", name)
-        self.assertIn("    environment: release\n", release_header)
-        self.assertIn("    permissions:\n      contents: write\n      actions: read\n", release_header)
-        self.assertIn("      GOTOOLCHAIN: local\n", release_header)
-        for block in (validation, release):
-            self.assertIn("    runs-on: ubuntu-latest\n", block)
-            checkout = block.split("        uses: actions/checkout@", 1)[1].split("      - name:", 1)[0]
-            self.assertIn("          ref: ${{ github.sha }}\n", checkout)
-            self.assertIn("          persist-credentials: false\n", checkout)
-            self.assertIn("pipeline.py select-version", block)
-            self.assertLess(block.index("name: Select release version"),
-                            block.index("name: Validate pipeline and release target"))
-        for forbidden in ("needs.validation.outputs", "download-artifact", "actions/cache", "cache-dependency-path",
+        self.assertIn("    permissions:\n      actions: read\n      contents: read\n      pull-requests: read\n", handoff)
+        for forbidden in ("environment:", "secrets.", "needs:", ": write", "write-all"):
+            self.assertNotIn(forbidden, handoff)
+        header = release.split("    steps:\n", 1)[0]
+        self.assertIn("    needs: handoff\n    if: needs.handoff.outputs.release == 'true'\n", header)
+        for override in ("always(", "failure(", "cancelled(", "continue-on-error"):
+            self.assertNotIn(override, header)
+        self.assertIn("    environment: release\n", header)
+        self.assertIn("    permissions:\n      contents: write\n      actions: read\n", header)
+        self.assertIn("      GOTOOLCHAIN: local\n", header)
+        for name, output in (("VERSION", "version"), ("BASE_COMMIT", "base"), ("TREE", "tree")):
+            self.assertIn("      RELEASE_" + name + ": " + "v" * (output == "version") + "${{ needs.handoff.outputs." + output + " }}\n", header)
+        for forbidden in ("actions/cache", "cache-dependency-path",
                           "make test-release-signing", "make build", "test-unit", "test-integration"):
             self.assertNotIn(forbidden, release)
         self.assertIn("          cache: false\n", release)
         self.assertEqual([line.strip().split("@", 1)[0] for line in release.splitlines() if "uses:" in line],
-                         ["uses: actions/checkout", "uses: actions/setup-go", "uses: actions/upload-artifact"])
-        steps = {block.split("\n", 1)[0]: block.split("\n", 1)[1]
-                 for block in release.split("      - name: ")[1:]}
+                         ["uses: actions/checkout", "uses: actions/download-artifact",
+                          "uses: actions/setup-go", "uses: actions/upload-artifact"])
+        steps = self.steps(release)
         for name, block in steps.items():
             self.assertEqual("secrets.GPG_" in block, name == "Prepare signed release", name)
-            self.assertEqual("GH_TOKEN:" in block,
-                             name in ("Validate pipeline and release target", "Publish verified release"), name)
+            self.assertEqual("GH_TOKEN:" in block, name in (
+                "Reverify the merged PR and its validation", "Validate pipeline and release target",
+                "Publish verified release"), name)
+        self.assertIn("          ref: ${{ github.sha }}\n", steps["Checkout release source"])
         self.assertIn("persist-credentials: false", steps["Checkout release source"])
+        self.assertIn("if: env.RELEASE_RESUME_COMMIT == ''", steps["Prepare signed release"])
         self.assertNotIn("        if:", steps["Publish verified release"])
         self.assertIn("if: always()", steps["Upload sanitized release logs"])
-        self.assertIn("if: always()", validation.split("- name: Upload sanitized validation logs", 1)[1])
+        self.assertIn('release_pr.py verify-tags "${RELEASE_VERSION#v}" "$RELEASE_BASE_COMMIT" "$RELEASE_TREE"',
+                      steps["Verify prepared history with public key only"])
         for name, label in [("Validate pipeline and release target", "target"),
                             ("Verify prepared history with public key only", "verify"),
                             ("Publish verified release", "publish"), ("Record release result", "summary")]:
             self.assertIn("scripts/release/capture.py " + label + " ", steps[name])
-        self.assertLess(list(steps).index("Validate pipeline and release target"),
-                        list(steps).index("Prepare signed release"))
-        self.assertLess(list(steps).index("Verify prepared history with public key only"),
-                        list(steps).index("Publish verified release"))
+        order = ["Reverify the merged PR and its validation", "Start from the parent of the merged commit",
+                 "Select release version", "Validate pipeline and release target", "Prepare signed release",
+                 "Verify prepared history with public key only", "Publish verified release"]
+        self.assertEqual([name for name in steps if name in order], order)
 
-    def test_workflow_validation_success_precedes_approval(self):
-        text = (ROOT / ".github/workflows/release.yml").read_text()
-        validation = text.split("\n  validation:\n", 1)[1].split("\n  release:\n", 1)[0]
-        release = text.split("\n  release:\n", 1)[1]
-        header = release.split("    steps:\n", 1)[0]
-        self.assertIn("    needs: validation\n", header)
-        for override in ("always(", "failure(", "cancelled(", "continue-on-error"):
-            self.assertNotIn(override, header)
-        predicate = next(line[8:] for line in header.splitlines() if line.startswith("    if: "))
-        steps = {block.split("\n", 1)[0]: block.split("\n", 1)[1]
-                 for job in (validation, release) for block in job.split("      - name: ")[1:]}
-        self.assertIn("capture.py tool-tests make test-release-signing", steps["Test release tooling"])
-        self.assertNotIn("        if:", steps["Test release tooling"])
-        self.assertIn("capture.py validation make build check test-unit test-integration", steps["Build, lint, and test"])
-        self.assertNotIn("        if:", steps["Build, lint, and test"])
-        self.assertIn("if: env.RELEASE_RESUME_COMMIT == ''", steps["Prepare signed release"])
-        # Evaluate the actual simple boolean predicates, not a job scheduler.
-        def evaluate(expression, values):
-            for name, value in values.items():
-                expression = expression.replace(name, repr(value))
-            return eval(expression.replace("&&", " and ").replace("false", "False"), {"__builtins__": {}})
-        for result in ("success", "failure", "cancelled", "skipped"):
-            for ref in ("refs/heads/main", "refs/heads/other"):
-                self.assertEqual(evaluate(predicate, {"github.ref": ref, "needs.validation.result": result}),
-                                 result == "success" and ref == "refs/heads/main")
-        self.assertIn("    if: github.ref == 'refs/heads/main'\n", validation)
-        target = validation.split("      - name: Validate pipeline and release target\n", 1)[1].split("      - name:", 1)[0]
-        self.assertNotIn("        if:", target)
-        self.assertIn("capture.py target python3 scripts/release/pipeline.py check\n", target)
-        self.assertLess(validation.index("name: Validate pipeline and release target"),
-                        validation.index("name: Test release tooling"))
+    def test_release_pr_validation_runs_every_check_without_credentials(self):
+        text = (ROOT / ".github/workflows/release-pr.yml").read_text()
+        self.assertIn("on:\n  pull_request:\n", text)
+        for forbidden in ("environment:", "secrets.", "write", "continue-on-error", "pull_request_target"):
+            self.assertNotIn(forbidden, text)
+        candidate, checks = text.split("\n  checks:\n", 1)
+        checks, gate = checks.split("\n  validation:\n", 1)
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", candidate)
+        self.assertIn("ref: ${{ needs.candidate.outputs.target }}", checks)
+        self.assertIn("    name: Release PR validation\n    needs: [candidate, checks]\n", gate)
+        steps = self.steps(checks)
+        for name, command in [("Validate release target", "capture.py target python3 scripts/release/pipeline.py check-candidate"),
+                              ("Require tidy modules", "capture.py prepare make check-go-mod"),
+                              ("Test release tooling", "capture.py tool-tests make test-release-signing"),
+                              ("Build, lint, and test", "capture.py validation make build check test-unit test-integration")]:
+            self.assertIn(command, steps[name])
+            self.assertNotIn("        if:", steps[name])
+        for name, block in steps.items():
+            self.assertEqual("GH_TOKEN:" in block, name == "Validate release target", name)
+        self.assertIn("if: always()", steps["Upload sanitized validation logs"])
 
 
 class CaptureTests(unittest.TestCase):
