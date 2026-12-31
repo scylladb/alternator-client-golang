@@ -9,7 +9,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/dynamodb v1.74.5
 	github.com/aws/smithy-go v1.29.0
 	github.com/google/go-cmp v0.7.0
-	github.com/klauspost/compress v1.20.5
+	github.com/klauspost/compress v1.21.0
 	github.com/scylladb/alternator-client-golang/shared v1.1.0
 )
 
